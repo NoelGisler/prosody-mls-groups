@@ -1,5 +1,5 @@
-# Prosody with the modules for MLS encryption and account-based groups.
-# Compiles the library for the processor that the image is built on.
+# Compiles everything from the files in this folder, for the processor it is built on.
+
 
 FROM rust:1-slim-trixie AS build
 WORKDIR /build
