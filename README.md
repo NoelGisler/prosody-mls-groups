@@ -15,7 +15,7 @@ This is a first version, tested only with a test client. Try it on a test server
 
 ## Run with Docker
 
-The `Dockerfile` adds the modules to the official image [`prosodyim/prosody:13.0`](https://prosody.im/doc/docker) and compiles the library for the processor it is built on. Compiling takes a few minutes on a small server.
+The [`Dockerfile`](Dockerfile) adds the modules to the official image [`prosodyim/prosody:13.0`](https://prosody.im/doc/docker). It fetches them from this repository and compiles the library for the processor it is built on, so you only need that one file. Put it in the folder of your `compose.yaml`:
 
 ```yaml
 services:
@@ -33,6 +33,8 @@ services:
       PROSODY_ARCHIVE_EXPIRY_DAYS: "60"
 ```
 
+- If you already have a Dockerfile based on that image, put the first part of ours, up to `cargo build`, at its top, and the lines from `COPY --from=build` on after your own `FROM`.
+- To update, run `docker compose build --pull` and `docker compose up -d`. This takes the newest state of the `main` branch. To stay on one version, replace `#main` with `#` and a full commit ID.
 - If you already run the official image, keep your volumes and settings. Replace `image:` with `build:`, and add the component and the modules to your existing values. Back up the data first.
 - The image deletes archived messages after 7 days unless `PROSODY_ARCHIVE_EXPIRY_DAYS` says otherwise. A device that is offline for longer misses them.
 - `groups.example.org` needs a DNS record and a certificate, like a MUC component.
