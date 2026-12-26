@@ -1,7 +1,7 @@
 """The scenarios. Each uses accounts of its own, so they run at the same time."""
 import asyncio, base64, hashlib, os, secrets
 import harness, datetime
-from harness import G, M, MAM, SID, HINTS, Device, Error, b64
+from harness import C, G, M, MAM, SID, HINTS, Device, Error, b64
 
 SERVICE = "groups.a.test"
 
@@ -798,3 +798,295 @@ async def test_restart_periodic(who, servers):
         if (await alice2.state(g)).find("{*}member[@jid='%s']" % bob.bare) is None:
             return
     raise AssertionError("Bob is still a member")
+
+
+# Calls
+
+def in_call(el):
+    return {p.get("session"): p for p in el.iter(f"{{{C}}}participant")}
+
+
+async def news_of(client, group, what, session, timeout=15):
+    m = await client.wait(lambda m: m.get("from") == group and any(x.get("session") == session for x in m.iterfind(f"{{{C}}}participants/{{{C}}}{what}")), f"{what} {session}", timeout)
+    assert m.find(f"{{{G}}}entry").get("seq") is None and m.find(f"{{{HINTS}}}no-store") is not None
+    return next(x for x in m.iterfind(f"{{{C}}}participants/{{{C}}}{what}") if x.get("session") == session)
+
+
+async def test_calls(who, _):
+    """Start, join from another server, decline, limits, leave, end"""
+    alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "b.test").setup()
+    bob2 = await who("bob", "b.test", "laptop").setup(first=False)
+    g = await group_of(alice, bob, carol)
+    assert C in [f.get("var") for f in (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", g)).iter("{http://jabber.org/protocol/disco#info}feature")]
+    assert (await bob.iq("get", f"<call xmlns='{C}'/>", g))[0].get("id") is None
+    before = int((await alice.state(g)).get("seq"))
+    version = (await alice.state(g)).get("version")
+
+    # The device has to be in the MLS group, and the values have to be valid
+    await alice.fails("forbidden", "set", f"<join xmlns='{C}' device='{'0' * 32}' session='{'1' * 32}'/>", g, "inactive-device")
+    await alice.fails("forbidden", "set", f"<join xmlns='{C}' device='{bob.id}' session='{'1' * 32}'/>", g, "inactive-device")
+    await alice.fails("bad-request", "set", f"<join xmlns='{C}' device='{alice.id}' session='x'/>", g)
+    await alice.fails("item-not-found", "set", f"<join xmlns='{C}' device='{alice.id}' session='{'1' * 32}' call='{'2' * 32}'/>", g)
+
+    a, r = await alice.join_call(g, attr=" ring='true' media='video'")
+    call = r.find("{*}call").get("id")
+    lk = r.find("{*}livekit")
+    claims = harness.token_claims(lk.get("token"))
+    assert claims["sub"] == a and claims["video"]["room"] == call and claims["video"]["canPublish"] is True and claims["exp"] - claims["nbf"] == 300
+    assert claims["video"].get("roomAdmin") is None and claims["video"]["canPublishData"] is False
+    assert alice.bare not in str(claims) and r.get("lease") == "4"
+    for d in (alice, bob, bob2, carol):
+        e, m = await d.entry(g, lambda e, m: m.find(f"{{{C}}}started") is not None, "start of the call")
+        x = m.find(f"{{{C}}}started")
+        assert (x.get("call"), x.get("ring"), x.get("media"), e.get("actor"), int(e.get("seq"))) == (call, "true", "video", alice.bare, before + 1)
+        assert e.get("version") is None
+    p = await news_of(bob, g, "participant", a)
+    assert p.get("jid") == alice.bare and p.get("device") == alice.id
+
+    # Bob declines on one device, only his own devices learn of it
+    await bob.iq("set", f"<decline xmlns='{C}' call='{call}'/>", g)
+    for d in (bob, bob2):
+        await d.wait(lambda m: m.find(f"{{{C}}}declined[@call='{call}']") is not None, "decline")
+    assert not any(m.find(f"{{{C}}}declined") is not None for m in alice.inbox + carol.inbox)
+
+    # and joins with the other one after all
+    b, r = await bob2.join_call(g, attr=f" call='{call}'")
+    assert set(in_call(r)) == {a, b}
+    await news_of(alice, g, "participant", b)
+    assert set(in_call((await carol.iq("get", f"<call xmlns='{C}'/>", g))[0])) == {a, b}
+    # A session belongs to one device
+    await carol.fails("conflict", "set", f"<join xmlns='{C}' device='{carol.id}' session='{b}'/>", g)
+    await carol.fails("item-not-found", "set", f"<leave xmlns='{C}' call='{call}' session='{b}'/>", g)
+    c, _r = await carol.join_call(g)
+    await bob.fails("resource-constraint", "set", f"<join xmlns='{C}' device='{bob.id}' session='{'3' * 32}'/>", g)
+
+    # Carol does not renew and is dropped, the others do
+    async def renew():
+        for _ in range(8):
+            await asyncio.sleep(1)
+            for d, s in ((alice, a), (bob2, b)):
+                await d.join_call(g, s, f" call='{call}'")
+    t = asyncio.create_task(renew())
+    left = await news_of(alice, g, "left", c)
+    assert left.get("jid") == carol.bare
+    q = await harness.livekit.asked("RemoveParticipant", room=call, identity=c)
+    assert q[2]["video"] == {"roomAdmin": True, "room": call}
+    await t
+    assert set(in_call((await carol.iq("get", f"<call xmlns='{C}'/>", g))[0])) == {a, b}
+    await carol.fails("conflict", "set", f"<join xmlns='{C}' device='{carol.id}' session='{c}'/>", g)
+
+    # The call ends with the last participant
+    await bob2.iq("set", f"<leave xmlns='{C}' call='{call}' session='{b}'/>", g)
+    await news_of(alice, g, "left", b)
+    await bob.fails("forbidden", "set", f"<end xmlns='{C}' call='{call}'/>", g)
+    await alice.iq("set", f"<leave xmlns='{C}' call='{call}' session='{a}'/>", g)
+    for d in (alice, bob):
+        e, m = await d.entry(g, lambda e, m: m.find(f"{{{C}}}ended") is not None, "end of the call")
+        assert int(e.get("seq")) == before + 2 and e.get("actor") is None and 7 <= int(m.find(f"{{{C}}}ended").get("duration")) < 40
+    await harness.livekit.asked("DeleteRoom", room=call)
+    assert (await alice.state(g)).get("version") == version
+
+    # A second call has another ID; an admin ends it for all
+    b, r = await bob.join_call(g)
+    call2 = r.find("{*}call").get("id")
+    assert call2 != call
+    await alice.fails("item-not-found", "set", f"<end xmlns='{C}' call='{call}'/>", g)
+    await alice.iq("set", f"<end xmlns='{C}' call='{call2}'/>", g)
+    e, m = await bob.entry(g, lambda e, m: m.find(f"{{{C}}}ended[@call='{call2}']") is not None, "end")
+    assert e.get("actor") == alice.bare
+    await bob.fails("item-not-found", "set", f"<join xmlns='{C}' device='{bob.id}' session='{b}' call='{call2}'/>", g)
+    # Both calls are in the archive
+    assert len([1 for m in await carol.archive() if m.find(f"{{{C}}}started") is not None]) == 2
+
+
+async def test_calls_membership(who, _):
+    """Removal, change of rights, removed device, deleted group"""
+    alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "b.test").setup()
+    dave = await who("dave", "a.test").setup()
+    g = await group_of(alice, bob, carol, policy="send='admin'")
+    for who_ in (dave,):
+        await who_.fails("item-not-found", "get", f"<call xmlns='{C}'/>", g)
+        await who_.fails("item-not-found", "set", f"<join xmlns='{C}' device='{who_.id}' session='{'1' * 32}'/>", g)
+    # In an announcement group, members can listen but not start
+    await bob.fails("forbidden", "set", f"<join xmlns='{C}' device='{bob.id}' session='{'1' * 32}'/>", g)
+    a, r = await alice.join_call(g)
+    call = r.find("{*}call").get("id")
+    b, r = await bob.join_call(g)
+    assert harness.token_claims(r.find("{*}livekit").get("token"))["video"]["canPublish"] is False
+    c, r = await carol.join_call(g)
+
+    async def renew():
+        while True:
+            await asyncio.sleep(1)
+            for d, s in ((alice, a), (bob, b)):
+                await d.join_call(g, s)
+    t = asyncio.create_task(renew())
+    try:
+        await alice.change(g, f"<role jid='{bob.bare}' role='admin'/>")
+        q = await harness.livekit.asked("UpdateParticipant", room=call, identity=b)
+        assert q[1]["permission"]["canPublish"] is True
+        # Carol is removed: she leaves the call before anybody has committed
+        await alice.change(g, f"<remove jid='{carol.bare}'/>")
+        await news_of(bob, g, "left", c, 2)
+        await harness.livekit.asked("RemoveParticipant", room=call, identity=c)
+        await carol.fails("item-not-found", "set", f"<join xmlns='{C}' device='{carol.id}' session='{'5' * 32}'/>", g)
+        ep = await alice.commit(g)
+        await bob.at_epoch(g, ep)
+        # Bob's device is removed from his account
+        t.cancel()
+        bob2 = await who("bob", "b.test", "laptop").setup(first=False)
+        await bob2.iq("set", f"<remove-device xmlns='{M}' device='{bob.id}'/>")
+        await news_of(alice, g, "left", b, 4)
+        await bob.fails("forbidden", "set", f"<join xmlns='{C}' device='{bob.id}' session='{'6' * 32}'/>", g, "inactive-device")
+        await alice.change(g, "<delete/>")
+        await harness.livekit.asked("DeleteRoom", room=call)
+    finally:
+        t.cancel()
+
+
+async def test_calls_unencrypted(who, _):
+    alice, bob = await who("alice", "a.test").setup(), await who("bob", "b.test").setup()
+    g = await group_of(alice, bob, policy="encryption='none'")
+    a, _r = await alice.join_call(g)
+    b, r = await bob.join_call(g)
+    assert set(in_call(r)) == {a, b}
+
+
+async def test_restart_calls(who, servers):
+    """A call survives a restart of the server"""
+    alice, bob = await who("alice", "a.test").setup(), await who("bob", "b.test").setup()
+    g = await group_of(alice, bob)
+    a, r = await alice.join_call(g)
+    b, _r = await bob.join_call(g)
+    call = r.find("{*}call").get("id")
+    await alice.close()
+    servers["a.test"].stop()
+    servers["a.test"].start()
+    await alice.connect()
+    await alice.returns()
+    await alice.groups()
+    _, r = await alice.join_call(g, a, f" call='{call}'")
+    assert set(in_call(r)) == {a, b}
+    # Bob does not report back, Alice does
+    left = asyncio.create_task(news_of(alice, g, "left", b))
+    while not left.done():
+        await asyncio.sleep(1)
+        await alice.join_call(g, a, f" call='{call}'")
+    await left
+
+
+async def test_calls_media(who, _):
+    """Real audio through a real LiveKit server, encrypted with keys from MLS"""
+    import numpy as np
+    from livekit import rtc
+    alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "b.test").setup()
+    g = await group_of(alice, bob, carol)
+    calls = {}
+    for d in (alice, bob, carol):
+        d.session, r = await d.join_call(g)
+        calls[d] = r
+    call = calls[carol].find("{*}call").get("id")
+    people = in_call(calls[carol])
+    assert len(people) == 3
+
+    async def renew():
+        while True:
+            await asyncio.sleep(1)
+            for d in (alice, bob):
+                await d.join_call(g, d.session)
+
+    def install(d, own=True):
+        for s, p in people.items():
+            if own or s != d.session:
+                key, index = d.call_key(g, call, p)
+                d.room.e2ee_manager.key_provider.set_key(s, key.encode(), index)
+
+    def use(d):
+        index = d.epoch(g) % 16
+        key, _ = d.call_key(g, call, people[d.session])
+        d.room.e2ee_manager.key_provider.set_key(d.session, key.encode(), index)
+        for f in d.room.e2ee_manager.frame_cryptors():
+            if f.participant_identity == d.session:
+                f.set_key_index(index)
+
+    rate = 48000
+    heard = {d: [] for d in (bob, carol)}
+    tasks = [asyncio.create_task(renew())]
+
+    async def listen(d, track):
+        async for ev in rtc.AudioStream(track, sample_rate=rate, num_channels=1):
+            heard[d].append(np.frombuffer(ev.frame.data, dtype=np.int16).copy())
+
+    async def tone(d):
+        """How strong the tone is in the last second heard, compared to everything else"""
+        heard[d].clear()
+        await asyncio.sleep(1.5)
+        x = np.concatenate(heard[d] or [np.zeros(rate // 2, np.int16)])[-rate:].astype(float)
+        spectrum = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+        f = np.fft.rfftfreq(len(x), 1 / rate)
+        return float(np.sqrt(np.mean(x ** 2))), float(spectrum[(f > 420) & (f < 460)].sum() / (spectrum.sum() + 1e-9))
+
+    try:
+        for d in (alice, bob, carol):
+            d.room = rtc.Room()
+            d.gone = asyncio.Event()
+            d.room.on("track_subscribed", lambda t, pub, p, d=d: d in heard and tasks.append(asyncio.create_task(listen(d, t))))
+            d.room.on("disconnected", lambda *_, d=d: d.gone.set())
+            lk = calls[d].find("{*}livekit")
+            options = rtc.E2EEOptions(key_provider_options=rtc.KeyProviderOptions(ratchet_window_size=0, failure_tolerance=-1))
+            await d.room.connect(lk.get("url"), lk.get("token"), rtc.RoomOptions(encryption=options))
+            assert d.room.local_participant.identity == d.session
+        install(alice)
+        install(bob)
+        # Carol's client does not have the keys, like the server
+        source = rtc.AudioSource(rate, 1)
+        track = rtc.LocalAudioTrack.create_audio_track("mic", source)
+        await alice.room.local_participant.publish_track(track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE))
+        use(alice)
+
+        async def play():
+            t = 0
+            while True:
+                x = (8000 * np.sin(2 * np.pi * 440 * np.arange(t, t + rate // 100) / rate)).astype(np.int16)
+                await source.capture_frame(rtc.AudioFrame(x.tobytes(), rate, 1, rate // 100))
+                t += rate // 100
+        tasks.append(asyncio.create_task(play()))
+        await asyncio.sleep(2)
+        level, share = await tone(bob)
+        assert level > 1000 and share > 0.9, f"Bob hears {level}, {share}"
+        level, share = await tone(carol)
+        assert level < 50, f"Carol hears {level}, {share} without the keys"
+
+        # Carol is removed. LiveKit disconnects her and does not accept her token again.
+        await alice.change(g, f"<remove jid='{carol.bare}'/>")
+        await asyncio.wait_for(carol.gone.wait(), 5)
+        lk = calls[carol].find("{*}livekit")
+        try:
+            await rtc.Room().connect(lk.get("url"), lk.get("token"))
+            raise AssertionError("Carol could connect again")
+        except rtc.ConnectError:
+            pass
+        # New epoch: Bob has the new keys first, then Alice starts to use hers
+        ep = await alice.commit(g)
+        await bob.at_epoch(g, ep)
+        del people[carol.session]
+        install(bob)
+        level, share = await tone(bob)
+        assert level > 1000 and share > 0.9, f"Old key: Bob hears {level}, {share}"
+        use(alice)
+        await asyncio.sleep(0.5)
+        level, share = await tone(bob)
+        assert level > 1000 and share > 0.9, f"New key: Bob hears {level}, {share}"
+        # With a wrong key at the new index, Bob would hear nothing
+        bob.room.e2ee_manager.key_provider.set_key(alice.session, b"wrong", ep % 16)
+        await asyncio.sleep(0.5)
+        level, share = await tone(bob)
+        assert level < 50, f"Wrong key: Bob hears {level}, {share}"
+        await alice.iq("set", f"<end xmlns='{C}' call='{call}'/>", g)
+        await asyncio.wait_for(bob.gone.wait(), 5)
+    finally:
+        for t in tasks:
+            t.cancel()
+        for d in (alice, bob, carol):
+            if hasattr(d, "room"):
+                await d.room.disconnect()

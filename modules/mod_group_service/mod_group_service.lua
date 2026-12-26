@@ -110,13 +110,14 @@ local function init_group(localpart, data)
 			data.mls = mls;
 			group:save();
 		end;
-		emit = function (build, accounts, _, actor)
+		emit = function (build, accounts, kind, actor)
 			if accounts then -- outside of the log, only for those concerned
 				local message = group:message(new_id(), {});
 				for _, child in ipairs { build() } do message:add_child(child); end
 				group:deliver(message:tag("store", { xmlns = xmlns_hints }):up(), accounts);
 			else
 				group:log(nil, { actor = actor }, { build() });
+				group:changed(kind);
 			end
 		end;
 	};
@@ -167,6 +168,14 @@ function group_methods:admins()
 	end
 	return list;
 end
+
+-- For other modules on this host, such as mod_group_calls. Fired after everything about the
+-- change was sent: members, roles, policy or MLS devices differ, or the group is deleted.
+function group_methods:changed(kind)
+	module:fire_event("group-changed", { group = self, kind = kind });
+end
+
+function get_group_by_localpart(localpart) return get_group(localpart); end -- luacheck: ignore 131
 
 function group_methods:encrypted() return self.data.policy.encryption == "mls"; end
 
@@ -381,6 +390,7 @@ function group_methods:destroy(actor)
 	for jid in pairs(concerned) do
 		request(self.jid, jid, st.stanza("removed", { xmlns = xmlns_groups, reason = "deleted", actor = actor })):next(nil, function () end);
 	end
+	self:changed("deleted");
 end
 
 -- Proposals that a change of membership leads to, for the same entry
@@ -463,6 +473,7 @@ function group_methods:end_membership(jid, actor, notify_reason, recorded)
 	if notify_reason then
 		request(self.jid, jid, st.stanza("removed", { xmlns = xmlns_groups, reason = notify_reason, actor = actor })):next(nil, function () end);
 	end
+	self:changed("members");
 end
 
 -- Offers membership. Resolves to "accepted", "pending" or "failed".
@@ -972,6 +983,7 @@ handlers["set:change"] = function (group, origin, stanza, el, from)
 			module:log("info", "Could not tell %s about the end of the membership: %s", ended[1], reason(e));
 		end);
 	end
+	if message then group:changed("state"); end
 	if #c.invite > 0 then group:invite(c.invite, finish); end
 end
 
@@ -1095,6 +1107,7 @@ local function handle_disco(group, origin, stanza, from)
 	for _, var in ipairs { xmlns_disco_info, xmlns_groups, xmlns_mls, xmlns_mam, xmlns_sid, xmlns_moderate } do
 		query:tag("feature", { var = var }):up();
 	end
+	module:fire_event("group-disco-info", { group = group, reply = query });
 	return reply_with(origin, stanza, query);
 end
 
@@ -1137,6 +1150,10 @@ module:hook("iq/bare", ds.guard(function (event)
 		return handle_archive(group, origin, stanza, el, from);
 	elseif xmlns == xmlns_moderate and name == "set:moderate" then
 		return handle_moderation(group, origin, stanza, el, from);
+	elseif xmlns and module:fire_event("group-iq/"..xmlns, {
+		group = group, origin = origin, stanza = stanza, element = el, from = from;
+	}) then
+		return true;
 	end
 	return send_error(origin, stanza, mkerr("cancel", "feature-not-implemented"));
 end), 1);

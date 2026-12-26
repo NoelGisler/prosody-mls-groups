@@ -11,15 +11,22 @@ async def main():
     p.add_argument("--storage", default="sql")
     p.add_argument("--extra", default="", help="additional global configuration")
     p.add_argument("--shared-http", action="store_true", help="serve user host and component under one HTTP host")
+    p.add_argument("--livekit", help="path of livekit-server, for the test with real media (needs the Python packages livekit and numpy)")
     p.add_argument("--keep", action="store_true")
     p.add_argument("tests", nargs="*")
     a = p.parse_args()
+    a.native = os.path.abspath(a.native)
     all_tests = {n[5:]: f for n, f in inspect.getmembers(tests, inspect.iscoroutinefunction) if n.startswith("test_")}
     chosen = {n: all_tests[n] for n in a.tests or all_tests}
+    if not a.livekit and not a.tests:
+        del chosen["calls_media"]
+        print("skip  calls_media (needs --livekit)")
     users = [f"{u}-{n.replace('_', '-')}" for n in chosen for u in ("alice", "bob", "carol", "dave")]
     root = tempfile.mkdtemp(prefix="mlstest-")
     harness.mls = harness.Mls(a.client)
     servers = {h: harness.Server(h, root, users, a.storage, a.prosody.split(), a.native, a.extra, a.shared_http) for h in ("a.test", "b.test")}
+    harness.livekit = harness.LiveKit(root, a.livekit)
+    await harness.livekit.start()
     for s in servers.values():
         s.start()
     failed, clients = [], []
@@ -51,6 +58,7 @@ async def main():
     finally:
         for s in servers.values():
             s.stop()
+        harness.livekit.stop()
     print(f"{len(chosen) - len([f for f in failed if f != 'log'])} of {len(chosen)} passed, {harness.Device.fetched} objects fetched by HTTP; logs: {root}")
     if not failed and not a.keep:
         shutil.rmtree(root)

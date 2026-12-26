@@ -1,17 +1,18 @@
 # MLS encryption and account-based groups for Prosody
 
-Server side of the two draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`, 0.0.7) and *Account-Based Group Chat* (`urn:xmpp:groups:0`, 0.0.4).
+Server side of the draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`, 0.0.7), *Account-Based Group Chat* (`urn:xmpp:groups:0`, 0.0.4) and *Group Calls* (`urn:xmpp:group-calls:0`, 0.0.1).
 
 | Module | Where it is loaded | What it does |
 |---|---|---|
 | `mod_mls` | user host | devices, linking, recovery data, KeyPackages, encrypted one-on-one chats |
 | `mod_account_groups` | user host | group list, invitations, delivery to all devices, archive, gap filling |
 | `mod_group_service` | component | hosts groups: members, roles, message log, moderation, MLS state |
+| `mod_group_calls` | component, optional | audio and video calls in groups, needs a LiveKit server |
 | `xmpp_mls.so` | loaded by the modules | lets Prosody call OpenMLS |
 
 `mod_group_service` also uses a file from `mod_mls`, so keep both folders in the module path even on a server that only hosts groups.
 
-Clients have to follow the same versions of the two documents. This is a first version, tested only with a test client. Try it on a test server before a real one, and see "Not tested" and "Not implemented" below.
+Clients have to follow the same versions of these documents. This is a first version, tested only with a test client. Try it on a test server before a real one, and see "Not tested" and "Not implemented" below.
 
 ## Run with Docker
 
@@ -69,6 +70,54 @@ Component "groups.example.org" "group_service"
 
 Checking a commit blocks Prosody briefly: 0.04 s in a group of 200 devices and 0.15 s in one of 1,000, measured in the test container.
 
+## Group calls
+
+Calls need [LiveKit](https://docs.livekit.io/transport/self-hosting/), a media server that you run next to Prosody. It forwards audio and video, which the clients encrypt, so it can't listen in. Prosody only decides who may connect. Without `mod_group_calls`, everything else works as before.
+
+1. Choose a name for the API key and create a secret, for example with `openssl rand -hex 32`.
+2. Create `livekit.yaml`:
+
+```yaml
+port: 7880
+rtc:
+  tcp_port: 7881
+  udp_port: 7882
+  use_external_ip: true
+keys:
+  prosody: PUT-THE-SECRET-HERE
+token_revocation:
+  enabled: true   # so that removed members can't connect again
+```
+
+3. Add LiveKit to your `compose.yaml`:
+
+```yaml
+  livekit:
+    image: livekit/livekit-server:v1.14.1
+    command: --config /etc/livekit.yaml
+    restart: unless-stopped
+    ports: ["7881:7881", "7882:7882/udp"]
+    volumes: ["./livekit.yaml:/etc/livekit.yaml:ro"]
+```
+
+4. Open TCP port 7881 and UDP port 7882 in the firewall. Let your reverse proxy forward `https://livekit.example.org`, including WebSocket connections, to port 7880 of the container.
+5. In Prosody's configuration, enable the module on the component, not on the `VirtualHost`:
+
+```lua
+Component "groups.example.org" "group_service"
+    name = "Groups"
+    http_external_url = "https://groups.example.org:5281/"
+    modules_enabled = { "group_calls" }
+    group_calls_livekit_url = "wss://livekit.example.org"      -- for the clients
+    group_calls_livekit_api_url = "http://livekit:7880"        -- for Prosody, inside the Docker network
+    group_calls_livekit_key = "prosody"
+    group_calls_livekit_secret = "PUT-THE-SECRET-HERE"
+```
+
+The environment variables of the Docker image can't enable a module on this component. If you use them, take the component out of `PROSODY_COMPONENTS` and put the block above into a file in `/etc/prosody/conf.d/`.
+
+The disco#info of `groups.example.org` then contains `urn:xmpp:group-calls:0`. Users on networks that block these ports need [TURN over TLS](https://docs.livekit.io/transport/self-hosting/deployment/), which LiveKit includes but which is not set up here. `token_revocation` needs LiveKit 1.14 or later. Without it, a removed member with a modified client could reconnect for about ten minutes, but would only receive encrypted media.
+
 ## Options
 
 Defaults are in brackets.
@@ -80,6 +129,8 @@ Defaults are in brackets.
 **`mod_account_groups`:** `account_groups_timeout` (60 s), `account_groups_offers_per_hour` (20), `account_groups_max_invitations` (100), `account_groups_startup_check` (30 s after start).
 
 **`mod_group_service`:** `group_service_restrict_creation` (`"local"`: only users of the parent domain; `true`: only `admins`; `false`: anyone), `group_service_max_members` (1000), `group_service_invites_per_hour` (100), `group_service_messages_per_minute` (120), `group_service_invite_days` (14), `group_service_offer_wait` (10 s), `group_service_position_interval` (3 s), `group_service_cache_size` (1000).
+
+**`mod_group_calls`:** the four `group_calls_livekit_…` options above, `group_calls_max_participants` (50), `group_calls_lease` (60 s; a participant that isn't heard from for this long is dropped), `group_calls_starts_per_hour` (20 per account).
 
 ## Build the library
 
@@ -104,6 +155,7 @@ These rules come from the XEP, so no library covers them. They are our own code 
 - `native/src/lib.rs`, `stage`: all devices of an account have the same identity key. Devices whose removal is pending don't count.
 - `native/src/lib.rs`, `split_welcome`: each account gets only the entries for its own devices.
 - `modules/mod_mls/mls_ds.lib.lua`: which device may join, and the order of commits.
+- `modules/mod_group_calls/mod_group_calls.lua`: who gets access to the media of a call, and who loses it. The media keys are derived in the clients only.
 
 ## Tests
 
@@ -115,15 +167,16 @@ cd tests
 python3 run.py --native ../xmpp_mls.so --client mlsclient/target/release/mlsclient
 ```
 
+The scenario `calls_media` sends real audio through LiveKit. It needs the Python packages `livekit` and `numpy` and the option `--livekit /path/to/livekit-server`, and is skipped otherwise. The other call scenarios use a stand-in for LiveKit's API.
+
 `--prosody 'command'` selects another Prosody and `--storage internal` the other storage. Give names to run single scenarios.
 
-All 18 scenarios passed on:
+Results on x86 with this version:
 
-- Prosody 0.12.4 with SQLite
-- Prosody 0.12.4 with internal storage
-- Prosody 13.0.6 with SQLite
-- Prosody 13.0.6 with SQLite and nearly all MLS objects sent over HTTP
-- the Docker image (Prosody 13.0 nightly build 111) on x86, with nearly all MLS objects sent over HTTP
+- Prosody 0.12.4 with SQLite, and with internal storage: all 22 scenarios that don't need LiveKit, and `calls_media` with SQLite
+- the Docker image (Prosody 13.0 nightly build 111): all 23, with LiveKit 1.14.1
+
+The version before group calls also passed its 18 scenarios on Prosody 13.0.6 and with nearly all MLS objects sent over HTTP.
 
 On 64-bit ARM, the tests last ran with the version for MLS 0.0.5, and passed.
 
@@ -136,6 +189,8 @@ The test client was written together with the modules from the same reading of t
 - push notifications
 - removing members whose server is unreachable for 30 days
 - deleting a user account, and blocking a group
+- video, screen sharing, and call clients other than LiveKit's Python library
+- LiveKit behind a reverse proxy or a firewall, and calls with many participants
 - Lua 5.2 and 5.3
 
 ### Not implemented

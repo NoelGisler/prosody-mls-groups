@@ -157,6 +157,7 @@ impl App {
                         let aad = B64.encode(pm.aad());
                         if let ProcessedMessageContent::ApplicationMessage(m) = pm.into_content() { Ok(json!({ "text": String::from_utf8(m.into_bytes()).unwrap(), "aad": aad })) } else { Err("not a message".into()) }
                     }
+                    "export" => Ok(json!({ "secret": B64.encode(g.export_secret(d.p.crypto(), &s("label"), &b("context")?, q["length"].as_u64().unwrap() as usize).map_err(e)?), "epoch": g.epoch().as_u64() })),
                     "members" => Ok(json!({ "list": g.members().map(|m| json!([m.index.u32(), String::from_utf8_lossy(m.credential.serialized_content())])).collect::<Vec<_>>() })),
                     _ => Err(format!("unknown op {op}")),
                 }

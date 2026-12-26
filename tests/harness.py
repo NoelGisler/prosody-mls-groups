@@ -3,13 +3,15 @@
 a.test (127.0.0.1) hosts groups.a.test, b.test is on 127.0.0.2. Both names have
 to be in /etc/hosts. See README.md.
 """
-import asyncio, base64, hashlib, json, os, secrets, subprocess, urllib.request, uuid
+import asyncio, base64, hashlib, hmac, json, os, secrets, subprocess, urllib.error, urllib.request, uuid
 import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 G, M = "urn:xmpp:groups:0", "urn:xmpp:mls:0"
 MAM, RSM, SID, HINTS = "urn:xmpp:mam:2", "http://jabber.org/protocol/rsm", "urn:xmpp:sid:0", "urn:xmpp:hints"
 SE = "urn:ietf:params:xml:ns:xmpp-stanzas"
+C = "urn:xmpp:group-calls:0"
+LIVEKIT_SECRET = "a-secret-for-tests-with-32-characters"
 IPS = {"a.test": "127.0.0.1", "b.test": "127.0.0.2"}
 b64 = lambda b: base64.b64encode(b).decode()
 
@@ -23,7 +25,7 @@ class Server:
         os.makedirs(accounts)
         for u in users:
             open(f"{accounts}/{u.replace('-', '%2d')}.dat", "w").write('return { ["password"] = "x" };')
-        component = 'Component "groups.a.test" "group_service"\n  modules_enabled = { "run_tasks" }\n  http_external_url = "https://groups.a.test/"\n' if host == "a.test" else ""
+        component = 'Component "groups.a.test" "group_service"\n  modules_enabled = { "run_tasks", "group_calls" }\n  http_external_url = "https://groups.a.test/"\n' if host == "a.test" else ""
         open(self.dir + "/hosts", "w").write("127.0.0.1 a.test groups.a.test\n127.0.0.2 b.test\n")
         if shared_http:
             extra += f'\nhttp_host = "{host}"'
@@ -51,6 +53,12 @@ group_service_position_interval = 1
 account_groups_startup_check = 1
 mls_dormant_days = 0.00004 -- 3.5 seconds
 group_service_invite_days = 0.0001 -- 8.6 seconds
+group_calls_livekit_url = "ws://127.0.0.1:7880"
+group_calls_livekit_api_url = "http://127.0.0.1:7980"
+group_calls_livekit_key = "testkey"
+group_calls_livekit_secret = "{LIVEKIT_SECRET}"
+group_calls_lease = 4
+group_calls_max_participants = 3
 {extra}
 VirtualHost "{host}"
   modules_enabled = {{ "mls", "account_groups", "run_tasks" }}
@@ -67,6 +75,71 @@ VirtualHost "{host}"
     def problems(self):
         text = open(self.dir + "/debug.log").read().splitlines()
         return [l for l in text if "\terror\t" in l or "raceback" in l]
+
+
+class LiveKit:
+    """Records what Prosody asks LiveKit to do, and passes it on to a real server if there is one"""
+
+    def __init__(self, root, binary):
+        self.root, self.binary, self.requests, self.process = root, binary, [], None
+
+    async def start(self):
+        self.server = await asyncio.start_server(self.serve, "127.0.0.1", 7980)
+        if self.binary:
+            config = self.root + "/livekit.yaml"
+            open(config, "w").write(f"""
+port: 7880
+bind_addresses: ["127.0.0.1"]
+rtc: {{ tcp_port: 7881, udp_port: 7882, use_external_ip: false, node_ip: 127.0.0.1, enable_loopback_candidate: true }}
+keys: {{ testkey: "{LIVEKIT_SECRET}" }}
+token_revocation: {{ enabled: true }}
+""")
+            self.process = subprocess.Popen([self.binary, "--config", config], stdout=open(self.root + "/livekit.log", "w"), stderr=subprocess.STDOUT)
+
+    def stop(self):
+        self.server.close()
+        if self.process:
+            self.process.terminate()
+            self.process.wait(10)
+
+    async def serve(self, r, w):
+        head = (await r.readuntil(b"\r\n\r\n")).decode()
+        headers = {k.lower(): v for k, v in (l.split(": ", 1) for l in head.split("\r\n")[1:] if l)}
+        body = await r.readexactly(int(headers["content-length"]))
+        path = head.split(" ")[1]
+        claims = token_claims(headers["authorization"].split(" ")[1])
+        code, answer = 200, b"{}"
+        if self.process:
+            def forward():
+                q = urllib.request.Request("http://127.0.0.1:7880" + path, body, {"Content-Type": "application/json", "Authorization": headers["authorization"]})
+                try:
+                    with urllib.request.urlopen(q) as a:
+                        return a.status, a.read()
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read()
+            code, answer = await asyncio.to_thread(forward)
+        self.requests.append((path.rsplit("/", 1)[1], json.loads(body), claims, code))
+        w.write(f"HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {len(answer)}\r\nConnection: close\r\n\r\n".encode() + answer)
+        w.close()
+
+    async def asked(self, method, **fields):
+        for _ in range(80):
+            for q in self.requests:
+                if q[0] == method and all(q[1].get(k) == v for k, v in fields.items()):
+                    return q
+            await asyncio.sleep(0.1)
+        raise AssertionError(f"LiveKit was not asked for {method} {fields}: {self.requests}")
+
+
+def token_claims(token):
+    """Checks the signature and returns the claims"""
+    head, claims, sig = token.split(".")
+    pad = lambda x: base64.urlsafe_b64decode(x + "=" * (-len(x) % 4))
+    assert hmac.compare_digest(hmac.digest(LIVEKIT_SECRET.encode(), f"{head}.{claims}".encode(), "sha256"), pad(sig)), "signature"
+    return json.loads(pad(claims))
+
+
+livekit = None  # set by run.py
 
 
 class Error(Exception):
@@ -451,3 +524,19 @@ class Device(Client):
                 await asyncio.sleep(0.1)
             else:
                 raise AssertionError("no subscription")
+
+    # Calls
+
+    async def join_call(self, group, session=None, attr=""):
+        session = session or secrets.token_hex(16)
+        r = (await self.iq("set", f"<join xmlns='{C}' device='{self.id}' session='{session}'{attr}/>", group))[0]
+        assert r.get("session") == session
+        return session, r
+
+    def call_key(self, group, call, participant):
+        """The media key of a participant in the current epoch, as text, and its index"""
+        v = lambda b: bytes([len(b)]) + b
+        jid, device, session = participant.get("jid"), participant.get("device"), participant.get("session")
+        context = b"\x01" + v(call.encode()) + v(jid.encode()) + bytes.fromhex(device) + bytes.fromhex(session)
+        r = self.m("export", conv=group, label="XMPP-MLS Group Call v1", context=b64(context), length=32)
+        return r["secret"], r["epoch"] % 16
