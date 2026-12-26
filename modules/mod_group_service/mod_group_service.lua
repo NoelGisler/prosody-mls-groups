@@ -112,8 +112,9 @@ local function init_group(localpart, data)
 		end;
 		emit = function (build, accounts, _, actor)
 			if accounts then -- outside of the log, only for those concerned
-				local message = group:message(new_id(), {}):add_child(build()):tag("store", { xmlns = xmlns_hints }):up();
-				group:deliver(message, accounts);
+				local message = group:message(new_id(), {});
+				for _, child in ipairs { build() } do message:add_child(child); end
+				group:deliver(message:tag("store", { xmlns = xmlns_hints }):up(), accounts);
 			else
 				group:log(nil, { actor = actor }, { build() });
 			end

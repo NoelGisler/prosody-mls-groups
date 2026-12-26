@@ -131,7 +131,7 @@ class Client:
                 if kind == "iq" and el.get("type") in ("result", "error"):
                     f, then = self.pending.pop(el.get("id"), (None, None))
                     if then and el.get("type") == "result":
-                        then()
+                        then(el)
                     if f and not f.done():
                         f.set_result(el)
                 elif kind == "message":
@@ -149,7 +149,7 @@ class Client:
         await asyncio.sleep(0.1)
 
     async def iq(self, type_, xml, to=None, then=None):
-        """'then' is called on success, before anything that arrives after the reply is handled"""
+        """'then' is called with the reply on success, before anything that arrives after the reply is handled"""
         id_ = uuid.uuid4().hex
         f = asyncio.get_running_loop().create_future()
         self.pending[id_] = f, then
@@ -234,7 +234,7 @@ class Device(Client):
         self.id = secrets.token_hex(16)
         self.on_message.append(self.handle)
         self.plain, self.sent, self.problems, self.reset_seen = {}, {}, [], set()
-        self.accepting = True
+        self.accepting, self.follow_up = True, []
 
     def m(self, op, **a):
         return mls(op, name=self.name, **a)
@@ -261,9 +261,10 @@ class Device(Client):
     def registration(self, element="register"):
         return f"<{element} xmlns='{M}' device='{self.id}' name='{self.resource}' identity-key='{self.pub}'><certificate>{self.cert}</certificate></{element}>"
 
-    async def publish(self, n):
+    async def publish(self, n, attr=""):
         l = self.m("key_packages", n=n + 1)["list"]
-        r = await self.iq("set", f"<publish xmlns='{M}' device='{self.id}'>" + "".join(f"<key-package>{k}</key-package>" for k in l[1:])
+        self.last_resort = l[0]
+        r = await self.iq("set", f"<publish xmlns='{M}' device='{self.id}'{attr}>" + "".join(f"<key-package>{k}</key-package>" for k in l[1:])
                           + f"<key-package last-resort='true'>{l[0]}</key-package></publish>")
         return int(r[0].get("available"))
 
@@ -289,6 +290,18 @@ class Device(Client):
     def epoch(self, conv):
         return self.m("epoch", conv=conv)["epoch"]
 
+    def group_id(self, conv):
+        return self.m("epoch", conv=conv)["group_id"]
+
+    def pending_proposals(self, conv):
+        return self.m("epoch", conv=conv)["pending"]
+
+    def committed(self, reply, conv):
+        """The proposals for the new epoch come with the result"""
+        self.follow_up = reply[0].findall("{*}proposals/{*}proposal")
+        if self.follow_up:
+            self.apply("proposals", reply[0].find("{*}proposals"), conv)
+
     def apply(self, name, c, conv):
         own, ep = self.epoch(conv), int(c.get("epoch") or 0)
         if name == "proposals" and own == ep:
@@ -298,7 +311,7 @@ class Device(Client):
         elif name == "welcome" and self.id in [d.get("id") for d in c.findall("{*}device")]:
             self.m("forget", conv=conv)
             self.m("join", conv=conv, welcome=blob(c, "welcome-message"), tree=blob(c, "tree"))
-        elif name == "reset":
+        elif name == "reset" and c.get("group-id") == self.group_id(conv):
             self.m("forget", conv=conv)
             self.reset_seen.add(conv)
 
@@ -333,8 +346,12 @@ class Device(Client):
         to, w = self.ds(conv)
         ep = self.epoch(conv)
         c = self.m("commit", conv=conv, **misbehave)
+
+        def accepted(reply):
+            self.m("merge", conv=conv)
+            self.committed(reply, conv)
         try:
-            r = await self.iq("set", self.commit_xml(c, ep, w), to, lambda: self.m("merge", conv=conv))
+            r = await self.iq("set", self.commit_xml(c, ep, w), to, accepted)
         except Error:
             self.m("clear", conv=conv)
             raise
@@ -355,10 +372,28 @@ class Device(Client):
         s = (await self.iq("get", f"<state xmlns='{M}'{w}/>", to))[0]
         c = self.m("external", conv=conv, group_info=blob(s, "group-info"), tree=blob(s, "tree"))
         try:
-            await self.iq("set", self.commit_xml(c, int(s.get("epoch")), w), to)
+            await self.iq("set", self.commit_xml(c, int(s.get("epoch")), w), to, lambda reply: self.committed(reply, conv))
         except Error:
             self.m("forget", conv=conv)
             raise
+
+    async def commits(self, conv, after=None, group_id=None):
+        to, w = self.ds(conv)
+        after = self.epoch(conv) if after is None else after
+        return (await self.iq("get", f"<commits xmlns='{M}'{w} after='{after}' group-id='{group_id or self.group_id(conv)}'/>", to))[0]
+
+    async def catch_up(self, conv):
+        """Processes the commits that this device has missed"""
+        while True:
+            r = await self.commits(conv)
+            for c in r.findall("{*}commit"):
+                self.m("proposals", conv=conv, list=[p.text for p in c.findall("{*}proposal")])
+                self.m("process", conv=conv, handshake=blob(c, "handshake"))
+            if self.epoch(conv) == int(r.get("epoch")):
+                break
+        if (p := r.find("{*}proposals")) is not None:
+            self.apply("proposals", p, conv)
+        return r
 
     def message(self, conv, text, hint="store", id_=None, data=None):
         id_ = id_ or str(uuid.uuid4())

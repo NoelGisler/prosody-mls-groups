@@ -113,14 +113,20 @@ impl App {
                 Ok(json!({ "handshake": out(&cm), "group_info": gi.map(|g| out(&g)) }))
             }
             "forget" => { d.groups.remove(&conv).map(|mut g| g.delete(d.p.storage())); Ok(json!({})) }
-            "epoch" => Ok(json!({ "epoch": d.groups.get(&conv).map(|g| g.epoch().as_u64()) })),
+            "epoch" => {
+                let g = d.groups.get(&conv);
+                Ok(json!({ "epoch": g.map(|g| g.epoch().as_u64()), "group_id": g.map(|g| B64.encode(g.group_id().as_slice())), "pending": g.map(|g| g.pending_proposals().count()) }))
+            }
             _ => {
                 let g = d.groups.get_mut(&conv).ok_or("no group")?;
                 match op.as_str() {
                     "proposals" => {
                         for x in list("list") {
                             let pm = g.process_message(&d.p, msg(x)?.try_into_protocol_message().map_err(e)?).map_err(e)?;
-                            if let ProcessedMessageContent::ProposalMessage(p) = pm.into_content() { g.store_pending_proposal(d.p.storage(), *p).map_err(e)?; } else { return Err("not a proposal".into()) }
+                            if let ProcessedMessageContent::ProposalMessage(p) = pm.into_content() {
+                                // the DS repeats proposals in the result and in the message about a commit
+                                if g.pending_proposals().any(|q| q.proposal_reference_ref() == p.proposal_reference_ref()) { continue; }
+                                g.store_pending_proposal(d.p.storage(), *p).map_err(e)?; } else { return Err("not a proposal".into()) }
                         }
                         Ok(json!({ "pending": g.pending_proposals().count() }))
                     }

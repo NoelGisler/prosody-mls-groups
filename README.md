@@ -1,6 +1,6 @@
 # MLS encryption and account-based groups for Prosody
 
-Server side of the two draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`, 0.0.5) and *Account-Based Group Chat* (`urn:xmpp:groups:0`, 0.0.2).
+Server side of the two draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`, 0.0.6) and *Account-Based Group Chat* (`urn:xmpp:groups:0`, 0.0.3).
 
 | Module | Where it is loaded | What it does |
 |---|---|---|
@@ -11,7 +11,7 @@ Server side of the two draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`,
 
 `mod_group_service` also uses a file from `mod_mls`, so keep both folders in the module path even on a server that only hosts groups.
 
-This is a first version, tested only with a test client. Try it on a test server before a real one, and see "Not tested" and "Not implemented" below.
+Clients have to follow the same versions of the two documents. This is a first version, tested only with a test client. Try it on a test server before a real one, and see "Not tested" and "Not implemented" below.
 
 ## Run with Docker
 
@@ -47,7 +47,7 @@ services:
 Needs Prosody 0.12 or 13 and `mod_mam`. SQL storage is advisable, because Prosody's internal storage keeps at most 10,000 archived items per account or group.
 
 1. Copy the three folders in `modules/` to a directory such as `/etc/prosody/modules`.
-2. Build `xmpp_mls.so` as described below, and copy it to a directory such as `/usr/local/lib/prosody/`. `prosodyctl about` shows which Lua version Prosody uses.
+2. Build `xmpp_mls.so` as described below, and copy it to a directory such as `/usr/local/lib/prosody/`. `prosodyctl about` shows which Lua version Prosody uses. When you update, always replace the modules and the library together.
 3. Extend the configuration:
 
 ```lua
@@ -117,13 +117,15 @@ python3 run.py --native ../xmpp_mls.so --client mlsclient/target/release/mlsclie
 
 `--prosody 'command'` selects another Prosody and `--storage internal` the other storage. Give names to run single scenarios.
 
-All 17 scenarios passed on:
+All 18 scenarios passed on:
 
 - Prosody 0.12.4 with SQLite
 - Prosody 0.12.4 with internal storage
 - Prosody 13.0.6 with SQLite
-- the Docker image built from this repository (Prosody 13.0 nightly build 111) on x86 and 64-bit ARM, with nearly all MLS objects sent over HTTP
 - Prosody 13.0.6 with SQLite and nearly all MLS objects sent over HTTP
+- the Docker image (Prosody 13.0 nightly build 111) on x86, with nearly all MLS objects sent over HTTP
+
+On 64-bit ARM, the tests last ran with the version for MLS 0.0.5, and passed.
 
 The test client was written together with the modules from the same reading of the XEPs. A misreading would therefore be in both, so the first independent client is the real test of the wire format.
 

@@ -214,11 +214,9 @@ own["get:devices"] = function (session, username, account, el)
 	session.mls_interested = true;
 	local device = id and account.devices[id];
 	if device then
+		-- A dormant device sees that it is one, and stays so until it publishes KeyPackages
 		bind_session(session, id, device);
-		local returned = device.status == "dormant";
-		if returned then device.status = "active"; end
 		save_account(username, account);
-		if returned then devices_changed(username, account); end
 	elseif id then
 		session.mls_device = nil; -- removed; the client sees that it is not in the list
 	end
@@ -230,6 +228,7 @@ own["set:register"] = function (session, username, account, el)
 	if not check_device_id(id) then return nil, bad("Invalid device ID"); end
 	if account.removed[id] then return nil, mkerr("auth", "forbidden", "inactive-device"); end
 	local existing = account.devices[id];
+	if existing and existing.status == "dormant" then return nil, mkerr("auth", "forbidden", "inactive-device"); end
 	local n = 0;
 	for _ in pairs(account.devices) do n = n + 1; end
 	if not existing and n >= max_devices then return nil, mkerr("wait", "resource-constraint", nil, nil, "Too many devices"); end
@@ -410,10 +409,11 @@ end
 own["set:publish"] = function (_, username, account, el)
 	local id = el.attr.device;
 	local device = account.devices[id];
-	-- A dormant device has to say first that it is back, with <devices/>
-	if not device or device.status ~= "active" then return nil, mkerr("auth", "forbidden", "inactive-device"); end
+	if not device or device.status == "pending" then return nil, mkerr("auth", "forbidden", "inactive-device"); end
 	local store = load_packages(username, id);
 	local was_empty = #store.list == 0 and not next(store.last);
+	local replace = el.attr.replace;
+	if replace == "true" or replace == "1" then store = { list = {}, last = {} }; end
 	local count = 0;
 	for kp_el in el:childtags("key-package") do
 		count = count + 1;
@@ -430,10 +430,16 @@ own["set:publish"] = function (_, username, account, el)
 		local last = kp_el.attr["last-resort"];
 		if last == "true" or last == "1" then store.last[kp.suite] = p; else table.insert(store.list, p); end
 	end
+	if count == 0 then return nil, bad("No KeyPackages"); end
 	while #store.list > max_key_packages do table.remove(store.list, 1); end
 	if not packages:set(package_key(username, id), store) then return nil, mkerr("wait", "internal-server-error"); end
 
-	if was_empty and count > 0 then
+	if device.status == "dormant" then
+		-- It is back, with keys that nobody has seen yet
+		device.status, device.seen = "active", now();
+		save_account(username, account);
+		devices_changed(username, account);
+	elseif was_empty then
 		announce(username, account); -- from now on, it can be added without its help
 	end
 	return supply(id, store);
@@ -539,8 +545,9 @@ local function get_chat(username, other)
 		emit = function (build, recipients)
 			for _, account in ipairs(recipients or members) do
 				local with = account == jid and other or jid;
-				module:send(st.message({ type = "normal", id = new_id(), from = jid, to = account })
-					:add_child(build(with)):tag("store", { xmlns = "urn:xmpp:hints" }));
+				local message = st.message({ type = "normal", id = new_id(), from = jid, to = account });
+				for _, child in ipairs { build(with) } do message:add_child(child); end
+				module:send(message:tag("store", { xmlns = "urn:xmpp:hints" }));
 			end
 		end;
 	};
@@ -688,6 +695,7 @@ module:daily("Mark unused MLS devices as dormant", function ()
 			end
 			if device.status == "active" and (device.seen or device.added) < now() - dormant_after then
 				device.status, changed = "dormant", true;
+				packages:set(package_key(username, id), nil);
 			end
 		end
 		save_account(username, account);

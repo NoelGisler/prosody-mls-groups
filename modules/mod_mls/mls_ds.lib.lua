@@ -88,7 +88,7 @@ function lib.guard(handler)
 end
 
 local function invalid_commit(text) return mkerr("cancel", "bad-request", "invalid-commit", nil, text); end
-local function stale(epoch) return mkerr("wait", "conflict", "stale-epoch", { epoch = ("%d"):format(epoch) }); end
+local function stale(d) return mkerr("wait", "conflict", "stale-epoch", { epoch = ("%d"):format(d.epoch), ["group-id"] = d.gid }); end
 local function no_group() return mkerr("cancel", "item-not-found"); end
 
 -- Large binary data (section 6) ---------------------------------------------
@@ -198,8 +198,8 @@ local conv_mt = { __index = conv };
 --   save(data)
 --   peer(jid)    for one-on-one chats: the other account from the point of view of 'jid'
 --   accounts()   array of the bare JIDs that belong to the conversation
---   emit(build, accounts, kind, actor)  sends the element that build(with)
---                returns; accounts is nil for everybody
+--   emit(build, accounts, kind, actor)  sends one message with the elements
+--                that build(with) returns; accounts is nil for everybody
 function lib.new(opts)
 	local self = setmetatable(opts, conv_mt);
 	self.data = self.data or {};
@@ -210,6 +210,12 @@ end
 function conv:save() return self.save_state(self.data); end
 
 function conv:exists() return self.data.gid ~= nil; end
+
+-- Whether an attribute 'group-id' names the current MLS group
+function conv:is_current(group_id)
+	local id = base64.decode((group_id:gsub("%s+", "")));
+	return self:exists() and id ~= nil and base64.encode(id) == self.data.gid;
+end
 
 function conv:has(account)
 	for _, a in ipairs(self.accounts()) do
@@ -279,6 +285,11 @@ function conv:refresh(account)
 		local group = self:group();
 		if not group then return; end
 		d.kps, d.claimed = d.kps or {}, d.claimed or {};
+		-- A device that comes back may have lost the keys for what was claimed before
+		for key in pairs(d.kps) do
+			local owner, device = key:match("^(.*) ([^ ]*)$");
+			if owner == account and not known.devices[device] then d.kps[key] = nil; end
+		end
 		local present = {};
 		for _, leaf in ipairs(group:leaves()) do
 			if leaf.account == account then present[leaf.device] = base64.encode(leaf.signature_key); end
@@ -404,6 +415,11 @@ function conv:proposals_element(list, with)
 	return el;
 end
 
+-- All that are pending, or nil if there are none
+function conv:pending_element(with)
+	if #self.data.proposals > 0 then return self:proposals_element(self.data.proposals, with); end
+end
+
 -- Issues missing proposals and sends them to everybody
 function conv:sync_and_emit()
 	local new, discarded = self:sync();
@@ -495,15 +511,16 @@ function conv:create(from, request)
 	end);
 end
 
--- accepted(epoch) is called before anything is sent to the conversation
+-- accepted(epoch, proposals) is called before anything is sent to the conversation;
+-- 'proposals' is the element with those for the new epoch, or nil
 function conv:commit(from, request, accepted)
 	local d = self.data;
 	local epoch = tonumber(request.attr.epoch);
-	local handshake, group_info, welcome, info;
+	local handshake, group_info, welcome, info, group_id;
 
 	local function check_epoch()
 		if not self:exists() then return no_group(); end
-		if epoch ~= d.epoch then return stale(d.epoch); end
+		if group_id ~= d.gid or epoch ~= d.epoch then return stale(d); end
 	end
 
 	return get_blob(request, "handshake"):next(function (data)
@@ -515,6 +532,9 @@ function conv:commit(from, request, accepted)
 	end):next(function (data)
 		welcome = data;
 		if not epoch or not handshake or not group_info then return promise.reject(mkerr("modify", "bad-request")); end
+		local id, id_err = native.handshake_group(handshake);
+		if not id then return promise.reject(invalid_commit(id_err)); end
+		group_id = base64.encode(id);
 		local e = check_epoch();
 		if e then return promise.reject(e); end
 		local group = self:group();
@@ -598,17 +618,19 @@ function conv:committed(result, handshake, group_info, welcome, accepted)
 	for _, a in ipairs(result.added) do d.kps[kp_key(a.account, a.device)] = nil; end
 	-- What was not part of the commit, or is a consequence of it. Stored together with the
 	-- new epoch, so that no message can come in between.
-	local proposals, abandoned = self:sync(true);
+	local _, abandoned = self:sync(true);
 	local leaving = {};
 	for _, p in ipairs(d.proposals) do
 		if p.leaf then leaving[kp_key(p.account, p.device)] = true; end
 	end
 	self:save();
-	accepted(d.epoch);
+	-- Nobody gets to see the new epoch without the proposals that belong to it
+	accepted(d.epoch, self:pending_element());
 
+	local commit = put_blob("handshake", base64.encode(handshake));
 	self.emit(function (with)
 		return st.stanza("commit", { xmlns = xmlns_mls, with = with, epoch = ("%d"):format(ended) })
-			:add_child(put_blob("handshake", base64.encode(handshake)));
+			:add_child(st.clone(commit)), self:pending_element(with);
 	end, nil, "commit", result.committer.account);
 
 	if #result.added > 0 and not abandoned then
@@ -630,16 +652,11 @@ function conv:committed(result, handshake, group_info, welcome, accepted)
 			self.emit(function (with)
 				local el = st.stanza("welcome", { xmlns = xmlns_mls, with = with, epoch = ("%d"):format(d.epoch) });
 				for _, device in ipairs(by_account[account].devices) do el:tag("device", { id = device }):up(); end
-				return el:add_child(put_blob("welcome-message", base64.encode(part))):add_child(st.clone(tree));
+				return el:add_child(put_blob("welcome-message", base64.encode(part))):add_child(st.clone(tree)), self:pending_element(with);
 			end, { account }, "welcome");
 		end
 	end
-	if abandoned then
-		self:reset();
-	elseif #proposals > 0 then
-		self.emit(function (with) return self:proposals_element(proposals, with); end, nil, "proposals");
-	end
-	return d.epoch;
+	if abandoned then self:reset(); end
 end
 
 function conv:state(with)
@@ -648,7 +665,8 @@ function conv:state(with)
 	local state = st.stanza("state", { xmlns = xmlns_mls, with = with, epoch = ("%d"):format(d.epoch) })
 		:add_child(put_blob("group-info", d.group_info))
 		:add_child(put_blob("tree", d.tree));
-	if #d.proposals > 0 then state:add_child(self:proposals_element(d.proposals)); end
+	local pending = self:pending_element();
+	if pending then state:add_child(pending); end
 	return state;
 end
 
@@ -656,9 +674,15 @@ function conv:commits(request, with)
 	local d = self.data;
 	local after = tonumber(request.attr.after);
 	if not d.gid then return nil, no_group(); end
+	local group_id = request.attr["group-id"];
+	if group_id and not self:is_current(group_id) then return nil, no_group(); end
 	if not after or after < 0 or after > d.epoch then return nil, mkerr("modify", "bad-request"); end
 	local reply = st.stanza("commits", { xmlns = xmlns_mls, with = with, epoch = ("%d"):format(d.epoch) });
-	if after == d.epoch then return reply; end
+	local pending = self:pending_element();
+	if after == d.epoch then
+		if pending then reply:add_child(pending); end
+		return reply;
+	end
 	local first;
 	for id in commit_log:find(self.key, { with = ("%d"):format(after), limit = 1 }) or function () end do first = id; end
 	if not first then return nil, no_group(); end
@@ -680,6 +704,7 @@ function conv:commits(request, with)
 		if not ok then break; end
 		ok = add(entry);
 	end
+	if pending and expected == d.epoch then reply:add_child(pending); end
 	return reply;
 end
 
@@ -692,8 +717,11 @@ function conv:discard()
 end
 
 function conv:reset(actor)
+	local gid = self.data.gid;
 	self:discard();
-	self.emit(function (with) return st.stanza("reset", { xmlns = xmlns_mls, with = with }); end, nil, "reset", actor);
+	self.emit(function (with)
+		return st.stanza("reset", { xmlns = xmlns_mls, with = with, ["group-id"] = gid });
+	end, nil, "reset", actor);
 end
 
 function conv:expire()
@@ -707,7 +735,7 @@ function conv:refuse_message(stanza)
 	local msg, err = native.private_message(base64.decode(stanza:get_child_text("encrypted", xmlns_mls) or "") or "");
 	if not msg then return mkerr("modify", "bad-request", nil, nil, err); end
 	local current = msg.epoch == d.epoch or (msg.epoch == d.epoch - 1 and d.previous_ok and d.epoch_started >= now() - message_grace);
-	if base64.encode(msg.group_id) ~= d.gid or not current then return stale(d.epoch); end
+	if base64.encode(msg.group_id) ~= d.gid or not current then return stale(d); end
 	if #d.proposals > 0 then return mkerr("wait", "conflict", "proposals-pending"); end
 end
 
@@ -735,15 +763,21 @@ function conv:handle_request(origin, stanza, with)
 		end):next(nil, fail);
 	elseif iq_type == "set" and name == "commit" then
 		local replied;
-		self:commit(from, request, function (epoch)
+		self:commit(from, request, function (epoch, follow_up)
 			replied = true;
-			answer(st.stanza("committed", { xmlns = xmlns_mls, with = with, epoch = ("%d"):format(epoch) }));
+			local committed = st.stanza("committed", { xmlns = xmlns_mls, with = with, epoch = ("%d"):format(epoch) });
+			if follow_up then committed:add_child(follow_up); end
+			answer(committed);
 		end):next(nil, function (e)
 			if replied then module:log("error", "After a commit in %s: %s", self.key, e); else fail(e); end
 		end);
 	elseif iq_type == "set" and name == "reset" then
+		local group_id = request.attr["group-id"];
+		if not group_id then return fail(mkerr("modify", "bad-request", nil, nil, "Missing 'group-id'")); end
+		-- Otherwise a late request would discard the group that has replaced the damaged one
+		if not self:is_current(group_id) then return fail(no_group()); end
 		origin.send(st.reply(stanza));
-		if self:exists() then self:reset(from); end
+		self:reset(from);
 	else
 		fail(mkerr("cancel", "feature-not-implemented"));
 	end

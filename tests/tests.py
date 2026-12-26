@@ -212,8 +212,11 @@ async def test_obsolete_add(who, _):
     # The Add for the new device has to wait: a commit with both identity keys would be invalid
     assert len((await state_of(alice, conv)).findall("{*}proposals/{*}proposal")) == 2
     ep = await alice.commit(conv)
-    m = await alice.wait(lambda m: (p := m.find(f"{{{M}}}proposals")) is not None and p.get("epoch") == str(ep), "what follows")
-    assert len(m.find(f"{{{M}}}proposals")) == 2, "removal of the tablet, addition of the new device"
+    assert len(alice.follow_up) == 2, "removal of the tablet, addition of the new device"
+    m = await alice.wait(lambda m: m.find(f"{{{M}}}commit[@epoch='{ep - 1}']") is not None, "commit")
+    p = m.find(f"{{{M}}}proposals")
+    assert p.get("epoch") == str(ep) and p.get("with") == conv and [x.text for x in p] == [x.text for x in alice.follow_up]
+    assert alice.pending_proposals(conv) == 2
     assert leaf_count(alice, conv) == 2
     ep = await alice.commit(conv)
     await new.at_epoch(alice.bare, ep)
@@ -239,10 +242,13 @@ async def test_restart_join_after_reset(who, servers):
     await alice.at_epoch(conv, ep + 1)
     assert leaf_count(alice, conv) == 3
     # The proposals that the external commit has ended are listed with it, and issued again
-    to, w = alice.ds(conv)
-    r = (await alice.iq("get", f"<commits xmlns='{M}'{w} after='{ep}'/>", to))[0]
-    assert len(r[0].findall("{*}proposal")) == 1
-    await alice.wait(lambda m: (p := m.find(f"{{{M}}}proposals")) is not None and p.get("epoch") == str(ep + 1), "the removal again")
+    assert len(new.follow_up) == 1, "the removal comes with the result"
+    m = await alice.wait(lambda m: m.find(f"{{{M}}}commit[@epoch='{ep}']") is not None, "external commit")
+    assert m.find(f"{{{M}}}proposals").get("epoch") == str(ep + 1) and len(m.find(f"{{{M}}}proposals")) == 1
+    r = await alice.commits(conv, after=ep)
+    assert len(r[0].findall("{*}proposal")) == 1 and [x.tag.split("}")[1] for x in r] == ["commit", "proposals"]
+    r = await alice.commits(conv)
+    assert [x.tag.split("}")[1] for x in r] == ["proposals"] and r[0].get("epoch") == str(ep + 1)
     # The DS reads its state from storage before the next commit
     await alice.close()
     for s in servers.values():
@@ -270,10 +276,61 @@ async def test_claims(who, _):
 
     async def claim(frm, attr=""):
         r = await alice.iq("set", f"<send xmlns='urn:test:tasks' from='{frm}' to='{bob.bare}'><claim xmlns='{M}' suite='0x0001'{attr}/></send>", "a.test")
-        return len(r[0])
-    assert await claim(alice.bare, f" with='{alice.bare}'") == 1
-    assert await claim(alice.bare) == 0, "claims to be a group"
-    assert await claim(alice.bare, " with='someone@a.test'") == 0, "with is not the sender"
+        return [d.findtext("{*}key-package") for d in r[0]]
+    with_ = f" with='{alice.bare}'"
+    first = await claim(alice.bare, with_)
+    assert len(first) == 1 and first[0]
+    assert not await claim(alice.bare), "claims to be a group"
+    assert not await claim(alice.bare, " with='someone@a.test'"), "with is not the sender"
+    # Publishing adds to the supply, unless the device wants to replace it
+    assert await bob.publish(2) == 6
+    old_last = bob.last_resort
+    assert await bob.publish(1, " replace='true'") == 1
+    a, b, c = [(await claim(alice.bare, with_))[0] for _ in range(3)]
+    assert b == c == bob.last_resort != old_last and a != b
+    await bob.fails("bad-request", "set", f"<publish xmlns='{M}' device='{bob.id}' replace='true'/>")
+    assert (await claim(alice.bare, with_))[0] == bob.last_resort, "a refused request has deleted something"
+
+
+async def test_follow_up(who, _):
+    """Proposals that a commit leaves over come with the commit and the Welcome"""
+    alice, bob = await who("alice", "a.test").setup(), await who("bob", "b.test").setup()
+    conv = bob.bare
+    await alice.start(conv)
+    await bob.at_epoch(alice.bare, await alice.commit(conv))
+    # A session that is not available still gets what the DS sends
+    quiet = who("bob", "b.test", "quiet")
+    await quiet.connect(presence=False)
+    await quiet.iq("get", f"<devices xmlns='{M}'/>")
+    alice.inbox.clear()
+    tablet = await who("bob", "b.test", "tablet").setup(first=False)
+    await alice.wait(lambda m: m.find(f"{{{M}}}proposals") is not None, "first addition")
+    # Alice commits before she has seen the second one
+    alice.accepting = False
+    laptop = await who("bob", "b.test", "laptop").setup(first=False)
+    await alice.wait(lambda m: m.find(f"{{{M}}}proposals") is not None, "second addition")
+    alice.accepting = True
+    ep = await alice.commit(conv)
+    assert len(alice.follow_up) == 1
+    await tablet.at_epoch(alice.bare, ep)
+    m = await tablet.wait(lambda m: m.find(f"{{{M}}}welcome") is not None, "welcome")
+    assert m.find(f"{{{M}}}proposals").get("epoch") == str(ep) and tablet.pending_proposals(alice.bare) == 1
+    m = await quiet.wait(lambda m: m.find(f"{{{M}}}commit") is not None, "commit without presence")
+    assert m.find(f"{{{M}}}proposals") is not None and m.get("type", "normal") == "normal"
+    # so the new device can commit at once. Meanwhile, Bob's phone misses everything.
+    bob.accepting = False
+    ep = await tablet.commit(alice.bare)
+    await laptop.at_epoch(alice.bare, ep)
+    await bob.iq("set", f"<remove-device xmlns='{M}' device='{laptop.id}'/>")
+    await alice.wait(lambda m: (p := m.find(f"{{{M}}}proposals")) is not None and p.get("epoch") == str(ep), "removal")
+    await bob.catch_up(alice.bare)
+    bob.accepting = True
+    assert bob.epoch(alice.bare) == ep and bob.pending_proposals(alice.bare) == 1
+    ep = await bob.commit(alice.bare)
+    await alice.at_epoch(conv, ep)
+    await say(bob, alice.bare, "all caught up", alice)
+    await tablet.at_epoch(alice.bare, ep)
+    assert not alice.problems and not tablet.problems, (alice.problems, tablet.problems)
 
 
 async def test_note_to_self(who, _):
@@ -283,8 +340,10 @@ async def test_note_to_self(who, _):
     assert await phone.start(me) == 1
     await laptop.at_epoch(me, await phone.commit(me))
     # After a reset of the identity no old leaf can commit, so the group starts over
+    id_ = phone.group_id(me)
     new = await reset_identity(who, "alice", "a.test")
-    await new.wait(lambda m: m.find(f"{{{M}}}reset") is not None, "reset")
+    m = await new.wait(lambda m: m.find(f"{{{M}}}reset") is not None, "reset")
+    assert m.find(f"{{{M}}}reset").get("group-id") == id_
     assert await new.start(me) == 0
 
 
@@ -308,7 +367,7 @@ async def test_commit_rules(who, _):
     alice.m("clear", conv=conv)
     await bob.commit(alice.bare)
     e = await alice.fails("conflict", "set", old, to, app="stale-epoch")
-    assert e.app_el.get("epoch") == str(ep + 1)
+    assert e.app_el.get("epoch") == str(ep + 1) and e.app_el.get("group-id") == alice.group_id(conv)
     await alice.at_epoch(conv, ep + 1)
     # somebody else's leaf
     c = alice.m("commit", conv=conv)
@@ -322,7 +381,7 @@ async def test_commit_rules(who, _):
     await bob.at_epoch(alice.bare, await alice.commit(conv))
     await say(alice, conv, "still fine", bob)
     # catching up
-    r = (await alice.iq("get", f"<commits xmlns='{M}'{w} after='0'/>", to))[0]
+    r = await alice.commits(conv, after=0)
     assert [int(x.get("epoch")) for x in r] == list(range(int(r.get("epoch")))), [x.get("epoch") for x in r]
     assert len(r[0].findall("{*}proposal")) == 2
     # lost state: rejoin replaces the old leaf
@@ -338,9 +397,26 @@ async def test_commit_rules(who, _):
         raise AssertionError("no limit")
     except Error as e:
         assert e.condition == "resource-constraint", e
-    await alice.iq("set", f"<reset xmlns='{M}'{w}/>", to)
-    await alice.wait(lambda m: m.find(f"{{{M}}}reset") is not None, "reset")
+    # Only the current group can be replaced
+    old_id, other = alice.group_id(conv), b64(secrets.token_bytes(24))
+    await alice.fails("item-not-found", "get", f"<commits xmlns='{M}'{w} after='0' group-id='{other}'/>", to)
+    await alice.fails("bad-request", "set", f"<reset xmlns='{M}'{w}/>", to)
+    await alice.fails("item-not-found", "set", f"<reset xmlns='{M}'{w} group-id='{other}'/>", to)
+    await state_of(alice, conv)
+    old = alice.m("commit", conv=conv)
+    alice.m("clear", conv=conv)
+    reset = f"<reset xmlns='{M}'{w} group-id='{old_id}'/>"
+    await alice.iq("set", reset, to)
+    m = await alice.wait(lambda m: m.find(f"{{{M}}}reset") is not None, "reset")
+    assert m.find(f"{{{M}}}reset").get("group-id") == old_id and conv in alice.reset_seen
     await alice.fails("item-not-found", "get", f"<state xmlns='{M}'{w}/>", to)
+    # Late requests for the old group don't harm the new one
+    await alice.start(conv)
+    await alice.fails("item-not-found", "set", reset, to)
+    e = await alice.fails("conflict", "set", alice.commit_xml(old, 0, w), to, app="stale-epoch")
+    assert e.app_el.get("epoch") == "0" and e.app_el.get("group-id") == alice.group_id(conv) != old_id
+    await bob.at_epoch(alice.bare, await alice.commit(conv))
+    await say(alice, conv, "a fresh start", bob)
 
 
 # Groups
@@ -680,11 +756,23 @@ async def test_restart_periodic(who, servers):
     laptop.on_message.clear()
     await laptop.connect()
     await laptop.iq("get", f"<devices xmlns='{M}'/>")  # the resource does not tell which device it is
-    await laptop.fails("forbidden", "set", f"<publish xmlns='{M}' device='{laptop.id}'/>", app="inactive-device")
+    await laptop.fails("forbidden", "set", laptop.registration(), app="inactive-device")
+    for _ in range(2):
+        assert (await laptop.returns())[laptop.id] == "dormant", "active before it has new KeyPackages"
+    try:
+        await laptop.rejoin(g)
+        raise AssertionError("a dormant device joined")
+    except Error as e:
+        assert e.app == "inactive-device", e
+    alice.inbox.clear()
+    assert await laptop.publish(2, " replace='true'") == 2
     assert (await laptop.returns())[laptop.id] == "active"
-    await laptop.publish(2)
+    await alice.entry(g, lambda e, m: m.find(f"{{{M}}}proposals") is not None, "addition of the laptop")
+    # It does not have to wait for somebody to commit that
     await laptop.rejoin(g)
     await alice.at_epoch(g, ep + 1)
+    assert not laptop.follow_up, "addition of a device that has joined by itself"
+    await say(laptop, g, "back again", alice)
 
     # The invitation has ended
     await asyncio.sleep(max(0, invited + 9.5 - asyncio.get_running_loop().time()))

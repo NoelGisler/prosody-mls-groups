@@ -504,6 +504,12 @@ fn xmpp_mls(lua: &Lua) -> LuaResult<LuaTable> {
         ret(lua, split_welcome(&data.as_bytes(), &refs).map(LuaBytes))
     })?)?;
 
+    // handshake_group(data) -> ID of the group that a commit is for
+    m.set("handshake_group", lua.create_function(|lua, data: LuaString| {
+        let id = public_message(&data.as_bytes()).map(|m| ProtocolMessage::from(m).group_id().as_slice().to_vec());
+        ret(lua, id.map(LuaBytes))
+    })?)?;
+
     // private_message(data) -> { group_id, epoch } of an application message
     m.set("private_message", lua.create_function(|lua, data: LuaString| {
         match message(&data.as_bytes()) {
