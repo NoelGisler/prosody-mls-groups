@@ -122,7 +122,7 @@ All 17 scenarios passed on:
 - Prosody 0.12.4 with SQLite
 - Prosody 0.12.4 with internal storage
 - Prosody 13.0.6 with SQLite
-- the Docker image built from this repository (Prosody 13.0 nightly build 111, x86), with nearly all MLS objects sent over HTTP
+- the Docker image built from this repository (Prosody 13.0 nightly build 111) on x86 and 64-bit ARM, with nearly all MLS objects sent over HTTP
 - Prosody 13.0.6 with SQLite and nearly all MLS objects sent over HTTP
 
 The test client was written together with the modules from the same reading of the XEPs. A misreading would therefore be in both, so the first independent client is the real test of the wire format.
@@ -134,7 +134,6 @@ The test client was written together with the modules from the same reading of t
 - push notifications
 - removing members whose server is unreachable for 30 days
 - deleting a user account, and blocking a group
-- ARM processors: the library was built for ARM64 and loads in an emulator, but the scenarios ran on x86 only
 - Lua 5.2 and 5.3
 
 ### Not implemented
