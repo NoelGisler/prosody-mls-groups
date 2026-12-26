@@ -173,8 +173,8 @@ The scenario `calls_media` sends real audio through LiveKit. It needs the Python
 
 Results on x86 with this version:
 
-- Prosody 0.12.4 with SQLite, and with internal storage: all 22 scenarios that don't need LiveKit, and `calls_media` with SQLite
-- the Docker image (Prosody 13.0 nightly build 111): all 23, with LiveKit 1.14.1
+- Prosody 0.12.4 with SQLite, and with internal storage: all 23 scenarios that don't need LiveKit, and `calls_media` with SQLite
+- the Docker image (Prosody 13.0 nightly build 111): all 24, with LiveKit 1.14.1
 
 The version before group calls also passed its 18 scenarios on Prosody 13.0.6 and with nearly all MLS objects sent over HTTP.
 

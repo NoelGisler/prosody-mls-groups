@@ -823,8 +823,8 @@ async def test_calls(who, _):
     version = (await alice.state(g)).get("version")
 
     # The device has to be in the MLS group, and the values have to be valid
-    await alice.fails("forbidden", "set", f"<join xmlns='{C}' device='{'0' * 32}' session='{'1' * 32}'/>", g, "inactive-device")
-    await alice.fails("forbidden", "set", f"<join xmlns='{C}' device='{bob.id}' session='{'1' * 32}'/>", g, "inactive-device")
+    await alice.fails("forbidden", "set", f"<join xmlns='{C}' device='{'0' * 32}' session='{'1' * 32}'/>", g, "not-in-mls-group")
+    await alice.fails("forbidden", "set", f"<join xmlns='{C}' device='{bob.id}' session='{'1' * 32}'/>", g, "not-in-mls-group")
     await alice.fails("bad-request", "set", f"<join xmlns='{C}' device='{alice.id}' session='x'/>", g)
     await alice.fails("item-not-found", "set", f"<join xmlns='{C}' device='{alice.id}' session='{'1' * 32}' call='{'2' * 32}'/>", g)
 
@@ -937,11 +937,50 @@ async def test_calls_membership(who, _):
         bob2 = await who("bob", "b.test", "laptop").setup(first=False)
         await bob2.iq("set", f"<remove-device xmlns='{M}' device='{bob.id}'/>")
         await news_of(alice, g, "left", b, 4)
-        await bob.fails("forbidden", "set", f"<join xmlns='{C}' device='{bob.id}' session='{'6' * 32}'/>", g, "inactive-device")
+        await bob.fails("forbidden", "set", f"<join xmlns='{C}' device='{bob.id}' session='{'6' * 32}'/>", g, "not-in-mls-group")
         await alice.change(g, "<delete/>")
         await harness.livekit.asked("DeleteRoom", room=call)
     finally:
         t.cancel()
+
+
+async def test_calls_reset(who, _):
+    """A call goes on after a reset of the MLS group, also for a device that is not added to the new one"""
+    alice, bob = await who("alice", "a.test").setup(), await who("bob", "b.test").setup()
+    # Without KeyPackages, Carol can only join by herself
+    carol = await who("carol", "b.test").setup(packages=0)
+    bob2 = await who("bob", "b.test", "laptop").setup(first=False)
+    g = await group_of(alice, bob)
+    await alice.befriend(carol)
+    await alice.change(g, f"<add jid='{carol.bare}'/>")
+    await carol.entry(g, lambda e, m: any(x.get("jid") == carol.bare for x in e.iter(f"{{{G}}}add")), "own entry")
+    await carol.rejoin(g)
+    await alice.at_epoch(g, carol.epoch(g))
+    a, r = await alice.join_call(g)
+    b, _r = await bob.join_call(g)
+    c, _r = await carol.join_call(g)
+    attr = f" call='{r.find('{*}call').get('id')}'"
+
+    async def renew(*sessions):
+        for d, s in sessions:
+            _, r = await d.join_call(g, s, attr)
+            assert set(in_call(r)) == {s for _, s in sessions}
+    await alice.iq("set", f"<reset xmlns='{M}' group-id='{alice.group_id(g)}'/>", g)
+    await renew((alice, a), (bob, b), (carol, c))
+    await carol.fails("item-not-found", "set", f"<join xmlns='{C}' device='{carol.id}' session='{'7' * 32}'/>", g)
+    # A device that its account removes now gets no Remove in the new group, but has to go as well
+    await bob2.iq("set", f"<remove-device xmlns='{M}' device='{bob.id}'/>")
+    await alice.start(g)
+    await alice.commit(g)
+    await news_of(alice, g, "left", b, 3)
+    await renew((alice, a), (carol, c))
+    await carol.fails("forbidden", "set", f"<join xmlns='{C}' device='{carol.id}' session='{'7' * 32}'/>", g, "not-in-mls-group")
+    await carol.rejoin(g)
+    await alice.at_epoch(g, carol.epoch(g))
+    await renew((alice, a), (carol, c))
+    # From now on, a Remove counts again
+    await alice.change(g, f"<remove jid='{carol.bare}'/>")
+    await news_of(alice, g, "left", c, 2)
 
 
 async def test_calls_unencrypted(who, _):

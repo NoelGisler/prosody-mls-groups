@@ -193,24 +193,32 @@ local function drop(group, localpart, sessions)
 	end
 end
 
--- Devices that are in the MLS group and stay there, or nil if that does not matter.
--- With 'expected', also those that are about to be added.
-local function mls_devices(group, expected)
+-- Devices that are in the MLS group and stay there, or nil if there is no such group
+local function mls_devices(group)
 	if not group:encrypted() or not group.mls:exists() then return nil; end
 	local handle = group.mls:group();
 	if not handle then return nil; end
 	local leaving, devices = {}, {};
 	for _, p in ipairs(group.mls.data.proposals) do
-		if p.leaf then
-			leaving[p.leaf] = true;
-		elseif expected then
-			devices[p.account.." "..p.device] = true;
-		end
+		if p.leaf then leaving[p.leaf] = true; end
 	end
 	for _, leaf in ipairs(handle:leaves()) do
 		if not leaving[leaf.index] then devices[leaf.account.." "..leaf.device] = true; end
 	end
 	return devices;
+end
+
+-- Whether the MLS group excludes the device of a participant. After a reset, participants are
+-- not in the new MLS group at first. They stay, unless their account has removed the device.
+local function excluded(group, devices, p)
+	if not devices then return false; end
+	local gid = group.mls.data.gid;
+	if devices[p.jid.." "..p.device] then
+		p.mls = gid;
+		return false;
+	end
+	local known = (group.mls.data.roster or {})[p.jid];
+	return p.mls == gid or known ~= nil and not known.devices[p.device];
 end
 
 -- Applies a change in the group to its call
@@ -220,13 +228,14 @@ module:hook("group-changed", function (event)
 	local call = calls[localpart];
 	if not call then return; end
 	if group.deleted then return finish(group, localpart, nil); end
-	-- After a reset, the participants are added to the new MLS group one after the other
-	local devices = mls_devices(group, true);
-	local gone = {};
+	local devices = mls_devices(group);
+	local gone, joined_mls = {}, false;
 	for session, p in pairs(call.participants) do
-		if not group.data.members[p.jid] or devices and not devices[p.jid.." "..p.device] then
+		local mls = p.mls;
+		if not group.data.members[p.jid] or excluded(group, devices, p) then
 			gone[#gone+1] = session;
 		else
+			joined_mls = joined_mls or p.mls ~= mls;
 			local rights, may_send = permission(group, p.jid);
 			if may_send ~= p.may_send then
 				p.may_send = may_send;
@@ -234,7 +243,11 @@ module:hook("group-changed", function (event)
 			end
 		end
 	end
-	if #gone > 0 then drop(group, localpart, gone); end
+	if #gone > 0 then
+		drop(group, localpart, gone);
+	elseif joined_mls then
+		save(localpart);
+	end
 end);
 
 -- Participants that have not been heard from
@@ -300,7 +313,7 @@ handlers["set:join"] = function (event)
 	if el.attr.call and not (call and call.id == el.attr.call) then return nil, not_found(); end
 
 	local present = call and call.participants[session];
-	if present then
+	if present then -- whatever the state of the MLS group is
 		if present.jid ~= from or present.device ~= device then return nil, mkerr("cancel", "conflict"); end
 		-- Not stored, a restart renews all of them anyway
 		present.expires = now() + lease;
@@ -313,7 +326,7 @@ handlers["set:join"] = function (event)
 	if group:encrypted() then
 		if not group.mls:exists() then return nil, not_found(); end
 		local devices = mls_devices(group);
-		if not devices or not devices[from.." "..device] then return nil, mkerr("auth", "forbidden", "inactive-device"); end
+		if not devices or not devices[from.." "..device] then return nil, mkerr("auth", "forbidden", "not-in-mls-group", { xmlns = xmlns_calls }); end
 	end
 
 	local started;
@@ -337,7 +350,7 @@ handlers["set:join"] = function (event)
 		if n >= max_participants then return nil, mkerr("wait", "resource-constraint", nil, nil, "The call is full"); end
 	end
 	local _, may_send = permission(group, from);
-	local p = { jid = from, device = device, since = now(), expires = now() + lease, may_send = may_send };
+	local p = { jid = from, device = device, since = now(), expires = now() + lease, may_send = may_send, mls = group:encrypted() and group.mls.data.gid or nil };
 	call.participants[session], call.used[session] = p, true;
 	save(localpart);
 	reply_joined(event, call, session);
