@@ -1,6 +1,6 @@
 # MLS encryption and account-based groups for Prosody
 
-Server side of the two draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`, 0.0.6) and *Account-Based Group Chat* (`urn:xmpp:groups:0`, 0.0.3).
+Server side of the two draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`, 0.0.7) and *Account-Based Group Chat* (`urn:xmpp:groups:0`, 0.0.4).
 
 | Module | Where it is loaded | What it does |
 |---|---|---|

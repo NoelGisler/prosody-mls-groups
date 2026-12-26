@@ -400,6 +400,8 @@ async def test_commit_rules(who, _):
     # Only the current group can be replaced
     old_id, other = alice.group_id(conv), b64(secrets.token_bytes(24))
     await alice.fails("item-not-found", "get", f"<commits xmlns='{M}'{w} after='0' group-id='{other}'/>", to)
+    for attr in ("after='0'", f"group-id='{old_id}'"):
+        await alice.fails("bad-request", "get", f"<commits xmlns='{M}'{w} {attr}/>", to)
     await alice.fails("bad-request", "set", f"<reset xmlns='{M}'{w}/>", to)
     await alice.fails("item-not-found", "set", f"<reset xmlns='{M}'{w} group-id='{other}'/>", to)
     await state_of(alice, conv)
@@ -605,7 +607,7 @@ async def test_group_roles(who, _):
     await bob.change(g, "<policy encryption='mls' send='member'/>")
     await bob.fails("not-allowed", "set", f"<change xmlns='{G}'><policy encryption='none'/></change>", g)
     send(bob, "r3")
-    await refused(bob, "r3", "policy-violation")
+    await refused(bob, "r3", "bad-request")
     await bob.start(g)
     await carol.at_epoch(g, await bob.commit(g))
     await say(carol, g, "now encrypted", bob)
@@ -644,9 +646,10 @@ async def test_group_messages(who, _):
     bob.w.write(f"<message type='groupchat' id='f' to='{g}'><entry xmlns='{G}' seq='1' actor='{alice.bare}'/><encrypted xmlns='{M}'>{data}</encrypted></message>".encode())
     e, m = await alice.entry(g, lambda e, m: m.get("id") == "f")
     assert len(m.findall(f"{{{G}}}entry")) == 1 and e.get("actor") == bob.bare
-    for bad in (f"<commit xmlns='{M}' epoch='1'/>", "<body>plain</body>"):
+    for bad in (f"<commit xmlns='{M}' epoch='1'/>", "<body>plain</body>",
+                *(f"<encrypted xmlns='{M}'>{data}</encrypted><{x}>plain</{x}>" for x in ("body", "subject", "thread"))):
         bob.w.write(f"<message type='groupchat' id='bad' to='{g}'>{bad}</message>".encode())
-        await bob.wait(error_for("bad"), "error")
+        await refused(bob, "bad", "bad-request")
 
     mod = f"<moderate xmlns='urn:xmpp:message-moderate:1' id='{sid}'><retract xmlns='urn:xmpp:message-retract:1'/><reason>no</reason></moderate>"
     await bob.fails("forbidden", "set", mod, g)

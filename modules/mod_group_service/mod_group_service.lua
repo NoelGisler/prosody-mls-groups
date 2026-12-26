@@ -1261,8 +1261,9 @@ module:hook("message/bare", function (event)
 	end
 
 	if group:encrypted() then
-		if not stanza:get_child("encrypted", xmlns_mls) or stanza:get_child("body") then
-			return send_error(origin, stanza, mkerr("modify", "policy-violation", nil, nil, "This group is encrypted"));
+		if not stanza:get_child("encrypted", xmlns_mls) or stanza:get_child("body")
+		or stanza:get_child("subject") or stanza:get_child("thread") then
+			return send_error(origin, stanza, mkerr("modify", "bad-request", nil, nil, "This group is encrypted"));
 		end
 		local e = group.mls:refuse_message(stanza);
 		if e then return send_error(origin, stanza, e); end

@@ -673,10 +673,12 @@ end
 function conv:commits(request, with)
 	local d = self.data;
 	local after = tonumber(request.attr.after);
-	if not d.gid then return nil, no_group(); end
 	local group_id = request.attr["group-id"];
-	if group_id and not self:is_current(group_id) then return nil, no_group(); end
-	if not after or after < 0 or after > d.epoch then return nil, mkerr("modify", "bad-request"); end
+	if not after or after < 0 or not group_id then
+		return nil, mkerr("modify", "bad-request", nil, nil, "Missing or invalid 'after' or 'group-id'");
+	end
+	if not self:is_current(group_id) then return nil, no_group(); end
+	if after > d.epoch then return nil, mkerr("modify", "bad-request"); end
 	local reply = st.stanza("commits", { xmlns = xmlns_mls, with = with, epoch = ("%d"):format(d.epoch) });
 	local pending = self:pending_element();
 	if after == d.epoch then
