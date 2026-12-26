@@ -1,0 +1,418 @@
+"""Starts two federated Prosody servers and provides XMPP clients with MLS.
+
+a.test (127.0.0.1) hosts groups.a.test, b.test is on 127.0.0.2. Both names have
+to be in /etc/hosts. See README.md.
+"""
+import asyncio, base64, hashlib, json, os, secrets, subprocess, urllib.request, uuid
+import xml.etree.ElementTree as ET
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+G, M = "urn:xmpp:groups:0", "urn:xmpp:mls:0"
+MAM, RSM, SID, HINTS = "urn:xmpp:mam:2", "http://jabber.org/protocol/rsm", "urn:xmpp:sid:0", "urn:xmpp:hints"
+SE = "urn:ietf:params:xml:ns:xmpp-stanzas"
+IPS = {"a.test": "127.0.0.1", "b.test": "127.0.0.2"}
+b64 = lambda b: base64.b64encode(b).decode()
+
+
+class Server:
+    def __init__(self, host, root, users, storage, prosody, native, extra="", shared_http=False):
+        self.host, self.dir, self.prosody = host, os.path.join(root, host), prosody
+        os.makedirs(self.dir + "/data")
+        os.makedirs(self.dir + "/certs")
+        accounts = f"{self.dir}/data/{host.replace('.', '%2e')}/accounts"
+        os.makedirs(accounts)
+        for u in users:
+            open(f"{accounts}/{u.replace('-', '%2d')}.dat", "w").write('return { ["password"] = "x" };')
+        component = 'Component "groups.a.test" "group_service"\n  modules_enabled = { "run_tasks" }\n  http_external_url = "https://groups.a.test/"\n' if host == "a.test" else ""
+        open(self.dir + "/hosts", "w").write("127.0.0.1 a.test groups.a.test\n127.0.0.2 b.test\n")
+        if shared_http:
+            extra += f'\nhttp_host = "{host}"'
+            component = component.replace('  http_external_url = "https://groups.a.test/"\n', "")
+        open(self.dir + "/prosody.cfg.lua", "w").write(f'''
+run_as_root = true
+pidfile = "{self.dir}/prosody.pid"
+data_path = "{self.dir}/data"
+plugin_paths = {{ "{HERE}/../modules", "{HERE}/plugins" }}
+mls_native_library = "{native}"
+interfaces = {{ "{IPS[host]}" }}
+local_interfaces = {{ "{IPS[host]}" }}
+http_ports = {{ 5280 }} https_ports = {{ }}
+log = {{ debug = "{self.dir}/debug.log", warn = "{self.dir}/warn.log" }}
+modules_enabled = {{ "roster", "saslauth", "dialback", "disco", "presence", "message", "iq", "carbons", "mam", "blocklist", "smacks", "admin_shell" }}
+c2s_require_encryption = false  s2s_require_encryption = false  s2s_secure_auth = false
+allow_unencrypted_plain_auth = true  authentication = "internal_plain"
+storage = {{ accounts = "internal", roster = "internal" }}
+default_storage = "{storage}"
+sql = {{ driver = "SQLite3", database = "prosody.sqlite" }}
+unbound = {{ hoststxt = "{self.dir}/hosts" }}
+http_external_url = "https://{host}/"
+mls_external_commits_per_hour = 6
+group_service_position_interval = 1
+account_groups_startup_check = 1
+mls_dormant_days = 0.00004 -- 3.5 seconds
+group_service_invite_days = 0.0001 -- 8.6 seconds
+{extra}
+VirtualHost "{host}"
+  modules_enabled = {{ "mls", "account_groups", "run_tasks" }}
+{component}''')
+
+    def start(self):
+        self.proc = subprocess.Popen([*self.prosody, "--config", self.dir + "/prosody.cfg.lua", "-F"],
+                                     stdout=open(self.dir + "/out.log", "a"), stderr=subprocess.STDOUT)
+
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait(10)
+
+    def problems(self):
+        text = open(self.dir + "/debug.log").read().splitlines()
+        return [l for l in text if "\terror\t" in l or "raceback" in l]
+
+
+class Error(Exception):
+    def __init__(self, el):
+        err = el.find("{*}error")
+        self.type = err.get("type")
+        names = [c.tag.split("}")[1] for c in err if not c.tag.endswith("}text")]
+        self.condition, self.app = names[0], names[1] if len(names) > 1 else None
+        text = err.find("{*}text")
+        self.app_el = next((c for c in err if c.tag.startswith("{" + M)), None)
+        super().__init__(f"{self.condition}/{self.app}: {text.text if text is not None else ''}")
+
+
+class Client:
+    """A plain XMPP connection"""
+
+    def __init__(self, jid, resource):
+        self.bare, self.resource = jid, resource
+        self.user, self.host = jid.split("@")
+        self.full = f"{jid}/{resource}"
+        self.pending, self.inbox, self.on_message, self.arrived = {}, [], [], asyncio.Event()
+
+    async def connect(self, presence=True):
+        for _ in range(100):
+            try:
+                self.r, self.w = await asyncio.open_connection(IPS[self.host], 5222)
+                break
+            except OSError:
+                await asyncio.sleep(0.1)
+        await self.open()
+        self.w.write(f"<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='PLAIN'>{b64(f'{chr(0)}{self.user}{chr(0)}x'.encode())}</auth>".encode())
+        assert (await self.next()).tag.endswith("success"), "login failed"
+        await self.open()
+        self.task = asyncio.create_task(self.loop())
+        await self.iq("set", f"<bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><resource>{self.resource}</resource></bind>")
+        if presence:
+            self.w.write(b"<presence/>")
+        return self
+
+    async def open(self):
+        self.parser, self.depth, self.ready = ET.XMLPullParser(["start", "end"]), 0, []
+        self.w.write(f"<?xml version='1.0'?><stream:stream to='{self.host}' version='1.0' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'>".encode())
+        await self.next()  # features
+
+    async def next(self):
+        while not self.ready:
+            data = await self.r.read(65536)
+            if not data:
+                raise ConnectionError("closed")
+            self.parser.feed(data)
+            for ev, el in self.parser.read_events():
+                self.depth += 1 if ev == "start" else -1
+                if ev == "end" and self.depth == 1:
+                    self.ready.append(el)
+        return self.ready.pop(0)
+
+    async def loop(self):
+        try:
+            while True:
+                el = await self.next()
+                kind = el.tag.split("}")[1]
+                if kind == "iq" and el.get("type") in ("result", "error"):
+                    f, then = self.pending.pop(el.get("id"), (None, None))
+                    if then and el.get("type") == "result":
+                        then()
+                    if f and not f.done():
+                        f.set_result(el)
+                elif kind == "message":
+                    for h in self.on_message:
+                        h(el)
+                    self.inbox.append(el)
+                    self.arrived.set()
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+
+    async def close(self):
+        self.w.write(b"</stream:stream>")
+        self.w.close()
+        self.task.cancel()
+        await asyncio.sleep(0.1)
+
+    async def iq(self, type_, xml, to=None, then=None):
+        """'then' is called on success, before anything that arrives after the reply is handled"""
+        id_ = uuid.uuid4().hex
+        f = asyncio.get_running_loop().create_future()
+        self.pending[id_] = f, then
+        self.w.write(f"<iq type='{type_}' id='{id_}'{f' to={chr(39)}{to}{chr(39)}' if to else ''}>{xml}</iq>".encode())
+        el = await asyncio.wait_for(f, 40)
+        if el.get("type") == "error":
+            raise Error(el)
+        return el
+
+    async def fails(self, condition, type_, xml, to=None, app=None):
+        try:
+            await self.iq(type_, xml, to)
+        except Error as e:
+            assert (e.condition, e.app) == (condition, app), f"expected {condition}/{app}, got {e}"
+            return e
+        raise AssertionError(f"expected {condition}, but it worked: {xml[:200]}")
+
+    async def wait(self, test, what="message", timeout=15):
+        """The first message in the inbox for which test(el) holds; it is taken out"""
+        async def search():
+            while True:
+                for m in self.inbox:
+                    if test(m):
+                        self.inbox.remove(m)
+                        return m
+                self.arrived.clear()
+                await self.arrived.wait()
+        try:
+            return await asyncio.wait_for(search(), timeout)
+        except asyncio.TimeoutError:
+            raise AssertionError(f"{self.full}: no {what}; inbox: {[ET.tostring(m).decode()[:300] for m in self.inbox[-6:]]}") from None
+
+    async def archive(self, extra="", to=None):
+        q = uuid.uuid4().hex
+        first = len(self.inbox)
+        fin = await self.iq("set", f"<query xmlns='{MAM}' queryid='{q}'><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>{MAM}</value></field>"
+                            f"{extra or '<field var=%sinclude-groupchat%s><value>true</value></field>' % (chr(39), chr(39))}</x><set xmlns='{RSM}'><max>250</max></set></query>", to)
+        res = [m for m in self.inbox if (r := m.find(f"{{{MAM}}}result")) is not None and r.get("queryid") == q]
+        for m in res:
+            self.inbox.remove(m)
+        self.fin = fin
+        return [m.find(".//{jabber:client}message") for m in res]
+
+
+def blob(parent, name):
+    """The Base64 text of an element, fetched from the server if it is a reference"""
+    el = parent.find("{*}" + name)
+    url = el.get("url")
+    if not url:
+        return el.text
+    host, path = url.removeprefix("https://").split("/", 1)
+    ip = IPS[host.removeprefix("groups.")]
+    data = urllib.request.urlopen(urllib.request.Request(f"http://{ip}:5280/{path}", headers={"Host": host})).read()
+    assert len(data) == int(el.get("size")) and b64(hashlib.sha256(data).digest()) == el.get("sha256")
+    Device.fetched += 1
+    return b64(data)
+
+
+class Mls:
+    """The process with the MLS state of all test devices"""
+    def __init__(self, path):
+        self.p = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def __call__(self, op, **args):
+        self.p.stdin.write(json.dumps({"op": op, **args}) + "\n")
+        self.p.stdin.flush()
+        r = json.loads(self.p.stdout.readline())
+        if "error" in r:
+            raise RuntimeError(f"{op}: {r['error']}")
+        return r
+
+
+mls = None  # set by run.py
+
+
+class Device(Client):
+    """A client that takes part in MLS conversations and handles what it is sent"""
+
+    def __init__(self, jid, resource):
+        super().__init__(jid, resource)
+        self.name = self.full
+        self.id = secrets.token_hex(16)
+        self.on_message.append(self.handle)
+        self.plain, self.sent, self.problems, self.reset_seen = {}, {}, [], set()
+        self.accepting = True
+
+    def m(self, op, **a):
+        return mls(op, name=self.name, **a)
+
+    async def setup(self, first=True, identity=None, packages=5):
+        await self.connect()
+        self.identity = identity or self.bare
+        self.key = self.m("device", account=self.bare)["key"]
+        await self.iq("get", f"<devices xmlns='{M}'/>")
+        await self.iq("get", f"<groups xmlns='{G}'/>")
+        if first:
+            self.pub = mls("identity", name=self.identity)["public"]
+            Device.identities[self.identity] = self.pub
+        self.pub = Device.identities[self.identity]
+        self.cert = self.m("certify", identity=self.identity, account=self.bare, device=self.id)["certificate"]
+        r = await self.iq("set", self.registration())
+        assert r[0].get("status") == "active"
+        if packages:
+            await self.publish(packages)
+        return self
+
+    identities, fetched = {}, 0
+
+    def registration(self, element="register"):
+        return f"<{element} xmlns='{M}' device='{self.id}' name='{self.resource}' identity-key='{self.pub}'><certificate>{self.cert}</certificate></{element}>"
+
+    async def publish(self, n):
+        l = self.m("key_packages", n=n + 1)["list"]
+        r = await self.iq("set", f"<publish xmlns='{M}' device='{self.id}'>" + "".join(f"<key-package>{k}</key-package>" for k in l[1:])
+                          + f"<key-package last-resort='true'>{l[0]}</key-package></publish>")
+        return int(r[0].get("available"))
+
+    # Incoming
+
+    def handle(self, el):
+        frm = el.get("from")
+        if not self.accepting or "/" in (frm or "/") and el.find(f"{{{M}}}encrypted") is None:
+            return
+        for c in el:
+            if not c.tag.startswith("{" + M):
+                continue
+            name = c.tag.split("}")[1]
+            conv = c.get("with") or (frm if frm != self.bare else None)
+            try:
+                if name == "encrypted":
+                    self.decrypt(el, c, frm.split("/")[0])
+                elif conv:
+                    self.apply(name, c, conv)
+            except RuntimeError as e:
+                self.problems.append(f"{name}: {e}")
+
+    def epoch(self, conv):
+        return self.m("epoch", conv=conv)["epoch"]
+
+    def apply(self, name, c, conv):
+        own, ep = self.epoch(conv), int(c.get("epoch") or 0)
+        if name == "proposals" and own == ep:
+            self.m("proposals", conv=conv, list=[p.text for p in c])
+        elif name == "commit" and own == ep:
+            self.m("process", conv=conv, handshake=blob(c, "handshake"))
+        elif name == "welcome" and self.id in [d.get("id") for d in c.findall("{*}device")]:
+            self.m("forget", conv=conv)
+            self.m("join", conv=conv, welcome=blob(c, "welcome-message"), tree=blob(c, "tree"))
+        elif name == "reset":
+            self.m("forget", conv=conv)
+            self.reset_seen.add(conv)
+
+    def decrypt(self, el, c, conv):
+        id_ = el.get("id")
+        if id_ in self.sent:
+            self.plain[id_] = self.sent[id_]
+            return
+        r = self.m("decrypt", conv=conv, data=c.text)
+        assert base64.b64decode(r["aad"])[2:].decode() == id_, "wrong stanza binding"
+        self.plain[id_] = r["text"]
+
+    # Requests to a Delivery Service
+
+    def ds(self, conv):
+        """Address of the Delivery Service, and the 'with' attribute"""
+        if "@groups." in conv:
+            return conv, ""
+        h = lambda j: hashlib.sha256(j.encode()).digest()
+        return min(self.bare, conv, key=h), f" with='{conv}'"
+
+    async def start(self, conv):
+        """Creates the MLS group and commits what the server proposes"""
+        to, w = self.ds(conv)
+        p = (await self.iq("get", f"<parameters xmlns='{M}'{w}/>", to))[0]
+        gi = self.m("create", conv=conv, extensions=p.find("{*}extensions").text, group_id=p.get("group-id"))["group_info"]
+        r = (await self.iq("set", f"<create xmlns='{M}'{w}><group-info>{gi}</group-info></create>", to))[0]
+        self.m("proposals", conv=conv, list=[x.text for x in r])
+        return len(r)
+
+    async def commit(self, conv, **misbehave):
+        to, w = self.ds(conv)
+        ep = self.epoch(conv)
+        c = self.m("commit", conv=conv, **misbehave)
+        try:
+            r = await self.iq("set", self.commit_xml(c, ep, w), to, lambda: self.m("merge", conv=conv))
+        except Error:
+            self.m("clear", conv=conv)
+            raise
+        assert int(r[0].get("epoch")) == ep + 1
+        return ep + 1
+
+    def commit_xml(self, c, ep, w):
+        welcome = f"<welcome-message>{c['welcome']}</welcome-message>" if c.get("welcome") else ""
+        return f"<commit xmlns='{M}'{w} epoch='{ep}'><handshake>{c['handshake']}</handshake>{welcome}<group-info>{c['group_info']}</group-info></commit>"
+
+    async def returns(self):
+        """What a client sends on each new session"""
+        r = (await self.iq("get", f"<devices xmlns='{M}' device='{self.id}'/>"))[0]
+        return {d.get("id"): d.get("status") for d in r}
+
+    async def rejoin(self, conv):
+        to, w = self.ds(conv)
+        s = (await self.iq("get", f"<state xmlns='{M}'{w}/>", to))[0]
+        c = self.m("external", conv=conv, group_info=blob(s, "group-info"), tree=blob(s, "tree"))
+        try:
+            await self.iq("set", self.commit_xml(c, int(s.get("epoch")), w), to)
+        except Error:
+            self.m("forget", conv=conv)
+            raise
+
+    def message(self, conv, text, hint="store", id_=None, data=None):
+        id_ = id_ or str(uuid.uuid4())
+        aad = b64(bytes([1, len(id_)]) + id_.encode())
+        data = data or self.m("encrypt", conv=conv, text=text, aad=aad)["data"]
+        self.sent[id_] = text
+        type_ = "groupchat" if "@groups." in conv else "chat"
+        self.w.write(f"<message type='{type_}' id='{id_}' to='{conv}'><encrypted xmlns='{M}'>{data}</encrypted><{hint} xmlns='{HINTS}'/></message>".encode())
+        return id_, data
+
+    async def reads(self, id_, text):
+        for _ in range(150):
+            if id_ in self.plain:
+                assert self.plain[id_] == text
+                return
+            await asyncio.sleep(0.1)
+        raise AssertionError(f"{self.full} can't read {text!r}: {self.problems}")
+
+    async def at_epoch(self, conv, ep):
+        for _ in range(150):
+            if self.epoch(conv) == ep:
+                return
+            await asyncio.sleep(0.1)
+        raise AssertionError(f"{self.full} is at epoch {self.epoch(conv)} of {conv}, not {ep}: {self.problems}")
+
+    # Groups
+
+    async def change(self, group, xml):
+        return (await self.iq("set", f"<change xmlns='{G}'>{xml}</change>", group))[0]
+
+    async def state(self, group, attr=""):
+        return (await self.iq("get", f"<state xmlns='{G}'{attr}/>", group))[0]
+
+    async def entry(self, group, test, what="entry"):
+        """Waits for a log entry whose <entry/> fulfils the test"""
+        m = await self.wait(lambda m: m.get("from") == group and (x := m.find(f"{{{G}}}entry")) is not None and test(x, m), what)
+        return m.find(f"{{{G}}}entry"), m
+
+    async def groups(self, ver=""):
+        r = (await self.iq("get", f"<groups xmlns='{G}'{ver}/>"))[0]
+        return {g.get("jid"): g for g in r}, r
+
+    async def befriend(self, other):
+        """Mutual subscription, so that invitations are accepted automatically"""
+        for a, b in ((self, other), (other, self)):
+            a.w.write(f"<presence type='subscribe' to='{b.bare}'/>".encode())
+        await asyncio.sleep(0.4)
+        for a, b in ((self, other), (other, self)):
+            a.w.write(f"<presence type='subscribed' to='{b.bare}'/>".encode())
+        for a, b in ((self, other), (other, self)):
+            for _ in range(100):
+                r = await a.iq("get", "<query xmlns='jabber:iq:roster'/>")
+                if any(i.get("jid") == b.bare and i.get("subscription") == "both" for i in r[0]):
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                raise AssertionError("no subscription")

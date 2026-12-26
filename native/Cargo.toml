@@ -1,0 +1,26 @@
+[package]
+name = "xmpp_mls"
+version = "0.1.0"
+edition = "2021"
+description = "Server-side MLS checks for the Prosody modules mod_mls and mod_group_service"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["lua54"]
+lua54 = ["mlua/lua54"]
+lua53 = ["mlua/lua53"]
+lua52 = ["mlua/lua52"]
+
+[dependencies]
+mlua = { version = "0.12", features = ["module"] }
+openmls = "0.10.0"
+openmls_traits = "0.7.0"
+openmls_basic_credential = "0.7.0"
+openmls_rust_crypto = "0.7.0"
+tls_codec = { version = "0.5.0", features = ["derive", "mls"] }
+
+[profile.release]
+lto = "thin"
+strip = true
