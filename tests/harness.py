@@ -3,14 +3,14 @@
 a.test (127.0.0.1) hosts groups.a.test, b.test is on 127.0.0.2. Both names have
 to be in /etc/hosts. See README.md.
 """
-import asyncio, base64, hashlib, hmac, json, os, secrets, subprocess, urllib.error, urllib.request, uuid
+import asyncio, base64, hashlib, hmac, json, os, secrets, sqlite3, subprocess, urllib.error, urllib.request, uuid
 import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-G, M = "urn:xmpp:groups:0", "urn:xmpp:mls:0"
+G, M = "urn:xmpp:groups:1", "urn:xmpp:mls:0"
 MAM, RSM, SID, HINTS = "urn:xmpp:mam:2", "http://jabber.org/protocol/rsm", "urn:xmpp:sid:0", "urn:xmpp:hints"
 SE = "urn:ietf:params:xml:ns:xmpp-stanzas"
-C = "urn:xmpp:group-calls:0"
+C = "urn:xmpp:group-calls:1"
 LIVEKIT_SECRET = "a-secret-for-tests-with-32-characters"
 IPS = {"a.test": "127.0.0.1", "b.test": "127.0.0.2"}
 b64 = lambda b: base64.b64encode(b).decode()
@@ -71,6 +71,18 @@ VirtualHost "{host}"
     def stop(self):
         self.proc.terminate()
         self.proc.wait(10)
+
+    def drop_last_entries(self, keys):
+        """Deletes the last entry of each log, while the server is stopped. Only for SQLite."""
+        path = f"{self.dir}/data/prosody.sqlite"
+        if not os.path.exists(path):
+            return False
+        with sqlite3.connect(path) as db:
+            for key in keys:
+                n = db.execute("DELETE FROM prosodyarchive WHERE sort_id = (SELECT max(sort_id) FROM prosodyarchive WHERE store = 'space_log' AND user = ?)", (key,)).rowcount
+                assert n == 1, key
+        db.close()
+        return True
 
     def problems(self):
         text = open(self.dir + "/debug.log").read().splitlines()
@@ -140,6 +152,20 @@ def token_claims(token):
 
 
 livekit = None  # set by run.py
+
+# What the test clients know about channels. A plain group chat is named by its space.
+main_channel = {}  # space: address of its first open channel
+private_channels = set()  # addresses
+
+
+def channel_of(conv):
+    """The address that messages are sent to"""
+    return main_channel[conv] if conv in main_channel else conv
+
+
+def mls_group_of(address):
+    """The address of the MLS group and of the log that a channel uses"""
+    return address if address in private_channels else address.split("/")[0]
 
 
 class Error(Exception):
@@ -255,11 +281,16 @@ class Client:
         except asyncio.TimeoutError:
             raise AssertionError(f"{self.full}: no {what}; inbox: {[ET.tostring(m).decode()[:300] for m in self.inbox[-6:]]}") from None
 
-    async def archive(self, extra="", to=None):
+    async def pages(self, extra, rsm):
+        """The ids of the messages on one page of the user's archive, and the reply"""
+        res = await self.archive(extra, rsm=rsm)
+        return [m.get("id") for m in res], self.fin
+
+    async def archive(self, extra="", to=None, rsm="<max>250</max>"):
         q = uuid.uuid4().hex
         first = len(self.inbox)
         fin = await self.iq("set", f"<query xmlns='{MAM}' queryid='{q}'><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>{MAM}</value></field>"
-                            f"{extra or '<field var=%sinclude-groupchat%s><value>true</value></field>' % (chr(39), chr(39))}</x><set xmlns='{RSM}'><max>250</max></set></query>", to)
+                            f"{extra or '<field var=%sinclude-groupchat%s><value>true</value></field>' % (chr(39), chr(39))}</x><set xmlns='{RSM}'>{rsm}</set></query>", to)
         res = [m for m in self.inbox if (r := m.find(f"{{{MAM}}}result")) is not None and r.get("queryid") == q]
         for m in res:
             self.inbox.remove(m)
@@ -317,7 +348,7 @@ class Device(Client):
         self.identity = identity or self.bare
         self.key = self.m("device", account=self.bare)["key"]
         await self.iq("get", f"<devices xmlns='{M}'/>")
-        await self.iq("get", f"<groups xmlns='{G}'/>")
+        await self.iq("get", f"<spaces xmlns='{G}'/>")
         if first:
             self.pub = mls("identity", name=self.identity)["public"]
             Device.identities[self.identity] = self.pub
@@ -345,7 +376,8 @@ class Device(Client):
 
     def handle(self, el):
         frm = el.get("from")
-        if not self.accepting or "/" in (frm or "/") and el.find(f"{{{M}}}encrypted") is None:
+        in_space = "@groups." in (frm or "")
+        if not self.accepting or not in_space and "/" in (frm or "/") and el.find(f"{{{M}}}encrypted") is None:
             return
         for c in el:
             if not c.tag.startswith("{" + M):
@@ -354,7 +386,7 @@ class Device(Client):
             conv = c.get("with") or (frm if frm != self.bare else None)
             try:
                 if name == "encrypted":
-                    self.decrypt(el, c, frm.split("/")[0])
+                    self.decrypt(el, c, frm if in_space else frm.split("/")[0])
                 elif conv:
                     self.apply(name, c, conv)
             except RuntimeError as e:
@@ -393,9 +425,13 @@ class Device(Client):
         if id_ in self.sent:
             self.plain[id_] = self.sent[id_]
             return
-        r = self.m("decrypt", conv=conv, data=c.text)
+        r = self.m("decrypt", conv=mls_group_of(conv), data=c.text)
         assert base64.b64decode(r["aad"])[2:].decode() == id_, "wrong stanza binding"
-        self.plain[id_] = r["text"]
+        text = r["text"]
+        if "@groups." in conv:
+            to, text = text.split("|", 1)
+            assert to == conv, "written for another channel"
+        self.plain[id_] = text
 
     # Requests to a Delivery Service
 
@@ -417,6 +453,10 @@ class Device(Client):
 
     async def commit(self, conv, **misbehave):
         to, w = self.ds(conv)
+        try:  # What was sent before the answer has arrived by then: a commit may miss new proposals
+            await self.iq("get", f"<state xmlns='{M}'{w}/>", to)
+        except Error:
+            pass
         ep = self.epoch(conv)
         c = self.m("commit", conv=conv, **misbehave)
 
@@ -469,9 +509,12 @@ class Device(Client):
         return r
 
     def message(self, conv, text, hint="store", id_=None, data=None):
+        """'conv' is an account, a channel, or a space, which stands for its first channel"""
+        conv = channel_of(conv)
+        content = f"{conv}|{text}" if "@groups." in conv else text  # <to/> in the envelope
         id_ = id_ or str(uuid.uuid4())
         aad = b64(bytes([1, len(id_)]) + id_.encode())
-        data = data or self.m("encrypt", conv=conv, text=text, aad=aad)["data"]
+        data = data or self.m("encrypt", conv=mls_group_of(conv), text=content, aad=aad)["data"]
         self.sent[id_] = text
         type_ = "groupchat" if "@groups." in conv else "chat"
         self.w.write(f"<message type='{type_}' id='{id_}' to='{conv}'><encrypted xmlns='{M}'>{data}</encrypted><{hint} xmlns='{HINTS}'/></message>".encode())
@@ -492,7 +535,7 @@ class Device(Client):
             await asyncio.sleep(0.1)
         raise AssertionError(f"{self.full} is at epoch {self.epoch(conv)} of {conv}, not {ep}: {self.problems}")
 
-    # Groups
+    # Spaces
 
     async def change(self, group, xml):
         return (await self.iq("set", f"<change xmlns='{G}'>{xml}</change>", group))[0]
@@ -501,12 +544,12 @@ class Device(Client):
         return (await self.iq("get", f"<state xmlns='{G}'{attr}/>", group))[0]
 
     async def entry(self, group, test, what="entry"):
-        """Waits for a log entry whose <entry/> fulfils the test"""
-        m = await self.wait(lambda m: m.get("from") == group and (x := m.find(f"{{{G}}}entry")) is not None and test(x, m), what)
+        """Waits for an entry from this address, or in the log of this space, whose <entry/> fulfils the test"""
+        m = await self.wait(lambda m: group in (m.get("from"), mls_group_of(m.get("from") or "")) and (x := m.find(f"{{{G}}}entry")) is not None and test(x, m), what)
         return m.find(f"{{{G}}}entry"), m
 
-    async def groups(self, ver=""):
-        r = (await self.iq("get", f"<groups xmlns='{G}'{ver}/>"))[0]
+    async def spaces(self, ver=""):
+        r = (await self.iq("get", f"<spaces xmlns='{G}'{ver}/>"))[0]
         return {g.get("jid"): g for g in r}, r
 
     async def befriend(self, other):
@@ -529,14 +572,15 @@ class Device(Client):
 
     async def join_call(self, group, session=None, attr=""):
         session = session or secrets.token_hex(16)
-        r = (await self.iq("set", f"<join xmlns='{C}' device='{self.id}' session='{session}'{attr}/>", group))[0]
+        r = (await self.iq("set", f"<join xmlns='{C}' device='{self.id}' session='{session}'{attr}/>", channel_of(group)))[0]
         assert r.get("session") == session
         return session, r
 
-    def call_key(self, group, call, participant):
+    def call_key(self, conv, call, participant):
         """The media key of a participant in the current epoch, as text, and its index"""
         v = lambda b: bytes([len(b)]) + b
         jid, device, session = participant.get("jid"), participant.get("device"), participant.get("session")
-        context = b"\x01" + v(call.encode()) + v(jid.encode()) + bytes.fromhex(device) + bytes.fromhex(session)
-        r = self.m("export", conv=group, label="XMPP-MLS Group Call v1", context=b64(context), length=32)
+        channel = channel_of(conv)
+        context = b"\x02" + v(channel.encode()) + v(call.encode()) + v(jid.encode()) + bytes.fromhex(device) + bytes.fromhex(session)
+        r = self.m("export", conv=mls_group_of(channel), label="XMPP-MLS Group Call v1", context=b64(context), length=32)
         return r["secret"], r["epoch"] % 16

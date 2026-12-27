@@ -1,5 +1,5 @@
 -- The Delivery Service of "MLS End-to-End Encryption", section 9.
--- Used by mod_mls for one-on-one chats and by mod_group_service for groups.
+-- Used by mod_mls for one-on-one chats and by mod_group_service for spaces and private channels.
 -- luacheck: globals module prosody
 
 local st = require "util.stanza";
@@ -192,10 +192,13 @@ local conv_mt = { __index = conv };
 
 -- opts:
 --   key          name in storage
---   jid          bare JID of the Delivery Service
+--   jid          address of the Delivery Service: a bare JID, or that of a private channel
+--   from         bare JID that requests to account servers come from, if not 'jid'
+--   announced(account)  optional: whether the account's server already announces
+--                changed devices because of another conversation at the same address
 --   kind         "direct" or "group"
 --   data         stored state or nil
---   save(data)
+--   save_state(data)
 --   peer(jid)    for one-on-one chats: the other account from the point of view of 'jid'
 --   accounts()   array of the bare JIDs that belong to the conversation
 --   emit(build, accounts, kind, actor)  sends one message with the elements
@@ -249,7 +252,7 @@ function conv:group()
 end
 
 function conv:iq(to, iq_type, child)
-	local iq = st.iq({ type = iq_type, from = self.jid, to = to, id = new_id() }):add_child(child);
+	local iq = st.iq({ type = iq_type, from = self.from or self.jid, to = to, id = new_id() }):add_child(child);
 	return lib.send_iq(iq, iq_timeout);
 end
 
@@ -303,7 +306,7 @@ function conv:refresh(account)
 			end
 		end
 		-- The first claim also makes the account's server announce changes to us
-		if n == 0 and d.claimed[account] then return; end
+		if n == 0 and (d.claimed[account] or self.announced and self.announced(account)) then return; end
 		return self:iq(account, "set", claim):next(function (reply)
 			d.kps, d.claimed = d.kps or {}, d.claimed or {};
 			d.claimed[account] = true;
@@ -438,17 +441,22 @@ function conv:devices_changed(account)
 	end);
 end
 
--- An account that has left
+-- An account that has left. Returns whether its server announces changed devices to us
+-- because of this conversation.
 function conv:forget(account)
 	local d = self.data;
-	if d.claimed and d.claimed[account] then
-		d.claimed[account] = nil;
-		self:iq(account, "set", st.stanza("release", { xmlns = xmlns_mls })):next(nil, function () end);
-	end
+	local claimed = d.claimed ~= nil and d.claimed[account] == true;
+	if claimed then d.claimed[account] = nil; end
 	if d.roster then d.roster[account] = nil; end
 	for key in pairs(d.kps or {}) do
 		if key:sub(1, #account + 1) == account.." " then d.kps[key] = nil; end
 	end
+	return claimed;
+end
+
+-- Ends the announcements of changed devices, for all conversations at our address
+function conv:release(account)
+	self:iq(account, "set", st.stanza("release", { xmlns = xmlns_mls })):next(nil, function () end);
 end
 
 -- Requests -------------------------------------------------------------------
@@ -730,7 +738,7 @@ function conv:expire()
 	commit_log:delete(self.key, { ["end"] = now() - commit_retention });
 end
 
--- For groups: why an application message can't be accepted, or nil
+-- For spaces: why an application message can't be accepted, or nil
 function conv:refuse_message(stanza)
 	local d = self.data;
 	if not d.gid then return no_group(); end

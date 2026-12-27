@@ -1,18 +1,26 @@
-# MLS encryption and account-based groups for Prosody
+# MLS encryption, spaces and group chats for Prosody
 
-Server side of the draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`, 0.0.8), *Account-Based Group Chat* (`urn:xmpp:groups:0`, 0.0.5) and *Group Calls* (`urn:xmpp:group-calls:0`, 0.0.2).
+Server side of the draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`, 0.0.9), *Account-Based Group Chat* (`urn:xmpp:groups:1`, 0.0.8) and *Group Calls* (`urn:xmpp:group-calls:1`, 0.0.3).
+
+A space has members, roles and rules, and one or more channels. Open channels are for all members, private channels for some of them. A plain group chat is a space with one channel.
 
 | Module | Where it is loaded | What it does |
 |---|---|---|
 | `mod_mls` | user host | devices, linking, recovery data, KeyPackages, encrypted one-on-one chats |
-| `mod_account_groups` | user host | group list, invitations, delivery to all devices, archive, gap filling |
-| `mod_group_service` | component | hosts groups: members, roles, message log, moderation, MLS state |
-| `mod_group_calls` | component, optional | audio and video calls in groups, needs a LiveKit server |
+| `mod_account_groups` | user host | list of spaces and channels, invitations, delivery to all devices, archive, gap filling |
+| `mod_group_service` | component | hosts spaces: members, roles, channels, bans and posting blocks, message logs, moderation, MLS state |
+| `mod_group_calls` | component, optional | audio and video calls in channels, needs a LiveKit server |
 | `xmpp_mls.so` | loaded by the modules | lets Prosody call OpenMLS |
 
 `mod_group_service` also uses a file from `mod_mls`, so keep both folders in the module path even on a server that only hosts groups.
 
 Clients have to follow the same versions of these documents. This is a first version, tested only with a test client. Try it on a test server before a real one, and see "Not tested" and "Not implemented" below.
+
+## Moving from the version without spaces
+
+This version is not compatible with the earlier one (`urn:xmpp:groups:0`), and there is no conversion. Clients need the new version too. Existing groups have to be created again. One-on-one chats, devices and keys stay as they are. The data of the old groups remains in Prosody's storage, but is not used any more.
+
+Until this version is in the branch `main`, replace `#main` with `#spaces` in the `Dockerfile` to try it.
 
 ## Run with Docker
 
@@ -45,7 +53,7 @@ services:
 
 ## Install without Docker
 
-Needs Prosody 0.12 or 13 and `mod_mam`. SQL storage is advisable, because Prosody's internal storage keeps at most 10,000 archived items per account or group.
+Needs Prosody 0.12 or 13 and `mod_mam`. SQL storage is advisable, because Prosody's internal storage keeps at most 10,000 archived items per account, space or private channel.
 
 1. Copy the three folders in `modules/` to a directory such as `/etc/prosody/modules`.
 2. Build `xmpp_mls.so` as described below, and copy it to a directory such as `/usr/local/lib/prosody/`. `prosodyctl about` shows which Lua version Prosody uses. When you update, always replace the modules and the library together.
@@ -69,6 +77,8 @@ Component "groups.example.org" "group_service"
 6. Restart Prosody and look for warnings from these modules in the log.
 
 Checking a commit blocks Prosody briefly: 0.04 s in a group of 200 devices and 0.15 s in one of 1,000, measured in the test container.
+
+Each private channel has an MLS group of its own, so some changes take longer in a space with many of them. Measured with 0.12.4 and SQLite in a space of three accounts with 100 private channels: about 2 s to remove a member who was in all of them, during which Prosody does nothing else, and about 2 s until a new device was proposed in all of them. A space with 1,000 members was not measured.
 
 ## Group calls
 
@@ -116,7 +126,7 @@ Component "groups.example.org" "group_service"
 
 The environment variables of the Docker image can't enable a module on this component. If you use them, take the component out of `PROSODY_COMPONENTS` and put the block above into a file in `/etc/prosody/conf.d/`.
 
-The disco#info of `groups.example.org` then contains `urn:xmpp:group-calls:0`. Users on networks that block these ports need [TURN over TLS](https://docs.livekit.io/transport/self-hosting/deployment/), which LiveKit includes but which is not set up here. `token_revocation` needs LiveKit 1.14 or later. Without it, a removed member with a modified client could reconnect for about ten minutes, but would only receive encrypted media.
+The disco#info of `groups.example.org` then contains `urn:xmpp:group-calls:1`. Users on networks that block these ports need [TURN over TLS](https://docs.livekit.io/transport/self-hosting/deployment/), which LiveKit includes but which is not set up here. `token_revocation` needs LiveKit 1.14 or later. Without it, a removed member with a modified client could reconnect for about ten minutes, but would only receive encrypted media.
 
 ## Options
 
@@ -124,11 +134,11 @@ Defaults are in brackets.
 
 **`mod_mls` and `mod_group_service`:** `mls_native_library` (otherwise `require "xmpp_mls"`), `mls_inline_limit` (65536 bytes; larger objects go over HTTP), `mls_max_blob_size` (4 MiB), `mls_blob_lifetime_days` (30), `mls_commit_retention_days` (90), `mls_external_commits_per_hour` (6), `mls_iq_timeout` (30 s).
 
-**`mod_mls`:** `mls_dormant_days` (60), `mls_max_devices` (20), `mls_max_key_packages` (200), `mls_allow_strangers` (true), `mls_claims_per_hour` (30).
+**`mod_mls`:** `mls_dormant_days` (60), `mls_max_devices` (20), `mls_max_key_packages` (200), `mls_allow_strangers` (true), `mls_claims_per_hour` (30 per requesting account), `mls_space_claims_per_hour` (300 for a space that the user is in, because it claims once for each private channel).
 
 **`mod_account_groups`:** `account_groups_timeout` (60 s), `account_groups_offers_per_hour` (20), `account_groups_max_invitations` (100), `account_groups_startup_check` (30 s after start).
 
-**`mod_group_service`:** `group_service_restrict_creation` (`"local"`: only users of the parent domain; `true`: only `admins`; `false`: anyone), `group_service_max_members` (1000), `group_service_invites_per_hour` (100), `group_service_messages_per_minute` (120), `group_service_invite_days` (14), `group_service_offer_wait` (10 s), `group_service_position_interval` (3 s), `group_service_cache_size` (1000).
+**`mod_group_service`:** `group_service_restrict_creation` (`"local"`: only users of the parent domain; `true`: only `admins`; `false`: anyone), `group_service_max_members` (1000), `group_service_max_channels` (200), `group_service_invites_per_hour` (100), `group_service_messages_per_minute` (120), `group_service_invite_days` (14), `group_service_offer_wait` (10 s), `group_service_position_interval` (3 s), `group_service_cache_size` (1000).
 
 **`mod_group_calls`:** the four `group_calls_livekit_…` options above, `group_calls_max_participants` (50), `group_calls_lease` (60 s; a participant that isn't heard from for this long is dropped), `group_calls_starts_per_hour` (20 per account).
 
@@ -171,24 +181,26 @@ The scenario `calls_media` sends real audio through LiveKit. It needs the Python
 
 `--prosody 'command'` selects another Prosody and `--storage internal` the other storage. Give names to run single scenarios.
 
-Results on x86 with this version:
+Results on x86 with this version (30 scenarios, of which only `calls_media` needs LiveKit):
 
-- Prosody 0.12.4 with SQLite, and with internal storage: all 23 scenarios that don't need LiveKit, and `calls_media` with SQLite
-- the Docker image (Prosody 13.0 nightly build 111): all 24, with LiveKit 1.14.1
+- Prosody 0.12.4 with SQLite: all 30, with LiveKit 1.14.1
+- Prosody 0.12.4 with internal storage: the 29 without LiveKit
+- Prosody 13.0.9, built from source, with SQLite, and with internal storage: the 29 without LiveKit
+- with nearly all MLS objects sent over HTTP (`mls_inline_limit = 200`), on 0.12.4 with SQLite and on 13.0.9 with internal storage: the 29 without LiveKit
 
-The version before group calls also passed its 18 scenarios on Prosody 13.0.6 and with nearly all MLS objects sent over HTTP.
-
-On 64-bit ARM, the tests last ran with the version for MLS 0.0.5, and passed.
+The Docker image last passed with the version before spaces, and 64-bit ARM with the one for MLS 0.0.5.
 
 The test client was written together with the modules from the same reading of the XEPs. A misreading would therefore be in both, so the first independent client is the real test of the wire format.
 
 ### Not tested
 
+- in this version: the Docker image and 64-bit ARM
+- spaces with hundreds of members
 - TLS between servers (the tests use dialback without encryption)
 - fetching objects from HTTPS addresses that a client supplies
 - push notifications
 - removing members whose server is unreachable for 30 days
-- deleting a user account, and blocking a group
+- deleting a user account, and blocking a space
 - video, screen sharing, and call clients other than LiveKit's Python library
 - LiveKit behind a reverse proxy or a firewall, and calls with many participants
 - Lua 5.2 and 5.3
@@ -200,4 +212,6 @@ The test client was written together with the modules from the same reading of t
 - ending the login of a removed device. The event `mls-device-removed` is fired so that another module can do it.
 - detecting devices that keep sending unusable commits
 - a gateway for ordinary MUC clients
-- storing group messages once per server rather than once per account
+- storing messages of spaces once per server rather than once per account
+- repeating the notice that a whole space was deleted. It is sent once; an account server that misses it finds out with its daily check.
+- an index for the archive of single channels. A query for one channel reads through the messages of the whole space, which can take a while if the channel is quiet and the others are not.

@@ -2,7 +2,7 @@
 local st = require "util.stanza";
 module:hook("iq-set/host/urn:test:tasks:run", function (event)
 	for _, task in ipairs(module:get_host_items("task")) do
-		if task.name:find("MLS") or task.name:find("group") then
+		if task.name:find("MLS") or task.name:find("group") or task.name:find("space") then
 			module:log("info", "Running %s", task.name);
 			task:run(os.time());
 		end

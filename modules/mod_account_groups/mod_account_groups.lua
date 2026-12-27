@@ -1,7 +1,11 @@
--- Account-Based Group Chat (urn:xmpp:groups:0), account server
+-- Account-Based Group Chat (urn:xmpp:groups:1), account server
 --
--- Keeps the list of an account's groups, receives and archives their entries,
--- fetches what is missing, and answers for the account. Load it on a VirtualHost.
+-- Keeps the list of an account's spaces and their channels, receives and archives
+-- the entries, fetches what is missing, and answers for the account. Load it on a
+-- VirtualHost.
+--
+-- Each space has a log, and each private channel has one of its own. A log is
+-- named by its address: the bare JID of the space, or the full JID of the channel.
 
 local st = require "util.stanza";
 local jid_bare = require "util.jid".bare;
@@ -9,6 +13,8 @@ local jid_split = require "util.jid".split;
 local jid_prep = require "util.jid".prep;
 local jid_resource = require "util.jid".resource;
 local datetime = require "util.datetime";
+local dataform = require "util.dataforms".new;
+local rsm = require "util.rsm";
 local promise = require "util.promise";
 local throttle = require "util.throttle";
 local cache = require "util.cache";
@@ -20,10 +26,11 @@ local now = os.time;
 local host = module.host;
 local bare_sessions = prosody.bare_sessions;
 
-local xmlns_groups = "urn:xmpp:groups:0";
+local xmlns_groups = "urn:xmpp:groups:1";
 local xmlns_mls = "urn:xmpp:mls:0";
 local xmlns_mam = "urn:xmpp:mam:2";
 local xmlns_sid = "urn:xmpp:sid:0";
+local xmlns_forward = "urn:xmpp:forward:0";
 local xmlns_retract = "urn:xmpp:message-retract:1";
 
 module:depends("mls");
@@ -33,43 +40,62 @@ local request_timeout = module:get_option_number("account_groups_timeout", 60);
 local offers_per_hour = module:get_option_number("account_groups_offers_per_hour", 20);
 local max_invitations = module:get_option_number("account_groups_max_invitations", 100);
 
-local store = module:open_store("account_groups");
-local seq_store = module:open_store("account_group_seq");
-local expiry_store = module:open_store("account_group_expiry"); -- by user: { [group JID] = time of the first message that expires }
+local store = module:open_store("account_spaces");
+local seq_store = module:open_store("account_space_seq"); -- by user: { [address of the log] = last number }
+local expiry_store = module:open_store("account_space_expiry"); -- by user: { [space] = time of the first message that expires }
 local archive = module:open_store(module:get_option_string("archive_store", "archive"), "archive");
 
 module:hook("account-disco-info", function (event)
-	(event.reply or event.stanza):tag("feature", { var = "urn:xmpp:groups:account:0" }):up();
+	(event.reply or event.stanza):tag("feature", { var = "urn:xmpp:groups:account:1" }):up();
 end);
 
 -- State ------------------------------------------------------------------------
 
--- { ver = n, groups = { [jid] = { status, name, inviter, expires, settings, ver, time } },
+-- { ver = n, spaces = { [jid] = { status, name, inviter, expires, settings, ver, time,
+--     version (of the space's log, up to which the channels are known),
+--     channels = { [id] = { settings, version (private ones only), and the attributes } } } },
 --   gone = { [jid] = ver }, leaving = { [jid] = true } }
 local function load(username)
 	local data = store:get(username) or {};
 	data.ver = data.ver or 0;
-	data.groups, data.gone, data.leaving = data.groups or {}, data.gone or {}, data.leaving or {};
+	data.spaces, data.gone, data.leaving = data.spaces or {}, data.gone or {}, data.leaving or {};
 	return data;
 end
 
 local function save(username, data)
 	local ok, err = store:set(username, data);
-	if not ok then error("Could not store the groups of "..username..": "..tostring(err)); end
+	if not ok then error("Could not store the spaces of "..username..": "..tostring(err)); end
 end
 
-local function group_element(jid, group)
-	local el = st.stanza("group", { xmlns = xmlns_groups, jid = jid, status = group.status, name = group.name });
-	if group.status == "invited" then
-		el.attr.inviter = group.inviter;
-		el.attr.expires = group.expires and datetime.datetime(group.expires);
+local channel_defaults = {
+	private = "false", send = "member", admit = "admin", expire = "0", position = "0", name = "", topic = "", category = "";
+};
+
+local function add_settings(el, settings)
+	el:tag("settings");
+	for _, child in ipairs(settings and st.deserialize(settings).tags or {}) do el:add_child(child); end
+	return el:up();
+end
+
+local function space_element(jid, space)
+	local el = st.stanza("space", { xmlns = xmlns_groups, jid = jid, status = space.status, name = space.name });
+	if space.status == "invited" then
+		el.attr.inviter = space.inviter;
+		el.attr.expires = space.expires and datetime.datetime(space.expires);
 	end
-	if group.status == "member" then
-		el:tag("settings");
-		if group.settings then
-			for _, child in ipairs(st.deserialize(group.settings).tags) do el:add_child(child); end
+	if space.status == "member" then
+		add_settings(el, space.settings);
+		local ids = {};
+		for id in pairs(space.channels) do ids[#ids+1] = id; end
+		table.sort(ids);
+		for _, id in ipairs(ids) do
+			local channel = space.channels[id];
+			local attr = { id = id };
+			for name in pairs(channel_defaults) do attr[name] = channel[name]; end
+			el:tag("channel", attr);
+			if channel.settings then add_settings(el, channel.settings); end
+			el:up();
 		end
-		el:up();
 	end
 	return el;
 end
@@ -78,47 +104,102 @@ local function interested_sessions(username)
 	local list = {};
 	local user = bare_sessions[username.."@"..host];
 	for _, session in pairs(user and user.sessions or {}) do
-		if session.groups_interested then list[#list+1] = session; end
+		if session.spaces_interested then list[#list+1] = session; end
 	end
 	return list;
 end
 
 -- Tells the clients about one entry of the list
 local function push(username, data, jid)
-	local group = data.groups[jid] or { status = "none" };
+	local space = data.spaces[jid] or { status = "none" };
 	local bare = username.."@"..host;
 	for _, session in ipairs(interested_sessions(username)) do
 		session.send(st.message({ type = "headline", from = bare, to = session.full_jid, id = new_id() })
-			:tag("groups", { xmlns = xmlns_groups, ver = ("%d"):format(data.ver), partial = "true" })
-				:add_child(group_element(jid, group)));
+			:tag("spaces", { xmlns = xmlns_groups, ver = ("%d"):format(data.ver), partial = "true" })
+				:add_child(space_element(jid, space)));
 	end
 end
 
+local function last_seq(username, address)
+	return (seq_store:get(username) or {})[address];
+end
+
+local function set_seq(username, address, seq)
+	local seqs = seq_store:get(username) or {};
+	seqs[address] = seq;
+	seq_store:set(username, next(seqs) and seqs or nil);
+end
+
 -- Adds, changes or (with nil) drops an entry
-local function set_group(username, jid, group)
+local function set_space(username, jid, space)
 	local data = load(username);
-	if not group and not data.groups[jid] then return data; end
+	if not space and not data.spaces[jid] then return data; end
 	data.ver = data.ver + 1;
-	data.groups[jid] = group;
-	if group then
-		group.ver = data.ver;
-		if group.status == "member" then group.time = group.time or now(); end
+	data.spaces[jid] = space;
+	if space then
+		space.ver = data.ver;
+		if space.status == "member" then
+			space.time, space.channels = space.time or now(), space.channels or {};
+		end
 		data.gone[jid] = nil;
 	else
 		data.gone[jid] = data.ver;
 		local seqs = seq_store:get(username) or {};
-		seqs[jid] = nil;
-		seq_store:set(username, seqs);
+		for address in pairs(seqs) do
+			if jid_bare(address) == jid then seqs[address] = nil; end
+		end
+		seq_store:set(username, next(seqs) and seqs or nil);
 	end
 	save(username, data);
 	push(username, data, jid);
 	return data;
 end
 
--- Drops invitations that have ended (section 8.7)
+-- For changes that the clients don't get to see
+local function store_space(username, jid, space)
+	local data = load(username);
+	data.spaces[jid] = space;
+	save(username, data);
+end
+
+-- The entry of a space that the account is a member of, or nil
+local function get_membership(username, jid)
+	local space = load(username).spaces[jid];
+	return space and space.status == "member" and space or nil;
+end
+
+local function drop_channel(space, username, jid, id)
+	space.channels[id] = nil;
+	set_seq(username, jid.."/"..id, nil);
+end
+
+-- Takes over the attributes of a <channel/> or <new-channel/> element. In a complete one,
+-- those that are absent have their default value. Returns whether anything has changed.
+local function update_channel(space, el, complete)
+	local id = el.attr.id;
+	if not id or #id > 32 or not id:match("^[a-z0-9]+$") then return false; end
+	local channel = space.channels[id];
+	local changed = channel == nil;
+	if not channel then
+		if not complete then return false; end
+		channel = {};
+		space.channels[id] = channel;
+	end
+	for name, default in pairs(channel_defaults) do
+		local value = el.attr[name];
+		if value or complete then
+			if name == "private" then value = (value == "1" or value == "true") and "true" or nil; end
+			if value == default then value = nil; end
+			if channel[name] ~= value then channel[name], changed = value, true; end
+		end
+	end
+	return changed;
+end
+
+-- Drops invitations that have ended (section 9.7)
 local function drop_expired(username)
-	for jid, group in pairs(load(username).groups) do
-		if group.status == "invited" and group.expires and group.expires <= now() then set_group(username, jid, nil); end
+	for jid, space in pairs(load(username).spaces) do
+		if space.status == "invited" and space.expires and space.expires <= now() then set_space(username, jid, nil); end
 	end
 end
 
@@ -174,12 +255,12 @@ local function short_name(name)
 	return name and name ~= "" and name:sub(1, 400) or nil;
 end
 
--- Messages from groups that an answer is outstanding for: they can arrive first.
--- By "user group-jid", or "user service" while a group is being created.
+-- Messages from spaces that an answer is outstanding for: they can arrive first.
+-- By "user space", or "user service" while a space is being created.
 local waiting = {};
 
-local receive; -- function (username, jid, stanza)
-local check_group; -- function (username, jid)
+local receive; -- function (username, stanza)
+local check_space; -- function (username, jid)
 
 local function wait_for(username, jid)
 	local key = username.." "..jid;
@@ -191,9 +272,7 @@ local function wait_for(username, jid)
 		if w.count > 0 then return; end
 		waiting[key] = nil;
 		for _, stanza in ipairs(w.queue) do
-			local from = stanza.attr.from;
-			local group = load(username).groups[from];
-			if group and group.status == "member" then receive(username, from, stanza); end
+			if get_membership(username, jid_bare(stanza.attr.from)) then receive(username, stanza); end
 		end
 	end
 end
@@ -203,14 +282,27 @@ local function waiting_for(username, jid)
 end
 
 module:hook("mls-authorize-claim", function (event)
-	local group = load(event.username).groups[event.from];
-	if group then return group.status == "member" or waiting_for(event.username, event.from) ~= nil; end
+	local space = load(event.username).spaces[event.from];
+	if space then return space.status == "member" or waiting_for(event.username, event.from) ~= nil; end
 	if waiting_for(event.username, event.from) then return true; end
 end);
 
--- Receiving entries (section 10.3) -----------------------------------------------
+-- Receiving entries (section 11.3) -----------------------------------------------
 
-local fetches = {}; -- by "user group": { queryid, results, buffer, tries }
+local fetches = {}; -- by "user log": { queryid, results, buffer, tries }
+
+-- The address of the log that an entry belongs to
+local function log_of(stanza)
+	local entry = stanza:get_child("entry", xmlns_groups);
+	local from = stanza.attr.from;
+	if entry and entry.attr.log == "channel" and jid_resource(from) then return from; end
+	return jid_bare(from);
+end
+
+local function entry_seq(stanza)
+	local entry = stanza:get_child("entry", xmlns_groups);
+	return entry and tonumber(entry.attr.seq);
+end
 
 local function tombstone(stanza)
 	local entry = stanza:get_child("entry", xmlns_groups);
@@ -240,20 +332,80 @@ local function delete_archived(username, query, test)
 	end
 end
 
--- Keeps the list up to date with what an entry says
-local function inspect(username, jid, stanza)
-	local entry = stanza:get_child("entry", xmlns_groups);
-	local change = get_child(entry, "change");
-	if change then
-		local group = load(username).groups[jid];
-		local info = get_child(change, "info");
-		local name = info and get_child(info, "name");
-		if name and group.name ~= short_name(name:get_text()) then
-			group.name = short_name(name:get_text());
-			set_group(username, jid, group);
+local function names_account(change, name, jid)
+	for _, el in ipairs(change.tags) do
+		if el.name == name and el.attr.jid == jid then return true; end
+	end
+	return false;
+end
+
+-- Whether the audience in a <channel/> element contains the account, and since when
+local function in_audience(el, jid)
+	for _, account in ipairs(el.tags) do
+		if account.name == "account" and account.attr.jid == jid then return true, tonumber(account.attr.since); end
+	end
+	return false;
+end
+
+-- Whether an entry is the one that let the account in, so that nothing before it is missing
+local function lets_in(stanza, jid)
+	local change = get_child(stanza:get_child("entry", xmlns_groups), "change");
+	if not change then return false; end
+	if names_account(change, "add", jid) or names_account(change, "admit", jid) then return true; end
+	for _, el in ipairs(change.tags) do
+		if el.name == "new-channel" and in_audience(el, jid) then return true; end
+	end
+	return false;
+end
+
+-- Keeps the list up to date with a change
+local function apply_change(username, address, entry, change)
+	local jid, channel_id = jid_bare(address), jid_resource(address);
+	local space = get_membership(username, jid);
+	local version = tonumber(entry.attr.version);
+	if not space or not version then return; end -- those without a number are for admins only
+	-- Entries that were fetched later can be older than the state that we know
+	local known = space.version;
+	if channel_id then known = space.channels[channel_id] and space.channels[channel_id].version; end
+	if known and version <= known then return; end
+
+	local changed = false;
+	for _, el in ipairs(change.tags) do
+		if channel_id then
+			if (el.name == "new-channel" or el.name == "channel") and el.attr.id == channel_id then
+				-- With the audience, it is complete
+				changed = update_channel(space, el, (in_audience(el, username.."@"..host))) or changed;
+			end
+		elseif el.name == "info" then
+			local name = get_child(el, "name");
+			if name and space.name ~= short_name(name:get_text()) then
+				space.name, changed = short_name(name:get_text()), true;
+			end
+		elseif el.name == "new-channel" or el.name == "channel" then
+			changed = update_channel(space, el, el.name == "new-channel") or changed;
+		elseif el.name == "delete-channel" and space.channels[el.attr.id or ""] then
+			drop_channel(space, username, jid, el.attr.id);
+			changed = true;
 		end
 	end
-	if tonumber(entry.attr.expire) and entry.attr.seq then
+	if not channel_id then
+		space.version = version;
+	elseif space.channels[channel_id] then
+		space.channels[channel_id].version = version;
+	end
+	(changed and set_space or store_space)(username, jid, space);
+end
+
+-- Archives and delivers an entry by sending it through the normal processing again
+local processing = false;
+local function process(username, stanza, seq)
+	local address = log_of(stanza);
+	local jid = jid_bare(address);
+	if seq then set_seq(username, address, seq); end
+	local entry = stanza:get_child("entry", xmlns_groups);
+	local change = get_child(entry, "change");
+	if change then apply_change(username, address, entry, change); end
+	if tonumber(entry.attr.expire) and seq then
 		local expiry = expiry_store:get(username) or {};
 		if not expiry[jid] then
 			expiry[jid] = now();
@@ -263,62 +415,59 @@ local function inspect(username, jid, stanza)
 	local retract = stanza:get_child("retract", xmlns_retract);
 	if retract and retract.attr.id and retract:get_child("moderated", "urn:xmpp:message-moderate:1") then
 		delete_archived(username, { with = jid }, function (message)
-			local sid = message:get_child_with_attr("stanza-id", xmlns_sid, "by", jid);
-			return sid and sid.attr.id == retract.attr.id and has_content(message);
+			local sid = message:get_child_with_attr("stanza-id", xmlns_sid, "by", address);
+			return sid and sid.attr.id == retract.attr.id and message.attr.from == stanza.attr.from and has_content(message);
 		end);
 	end
-end
-
--- Archives and delivers an entry by sending it through the normal processing again
-local function process(username, jid, stanza, seq)
-	if seq then
-		local seqs = seq_store:get(username) or {};
-		seqs[jid] = seq;
-		seq_store:set(username, seqs);
+	processing = true;
+	local ok, err = pcall(module.fire_event, module, "message/bare", { origin = prosody.hosts[host], stanza = stanza, spaces_checked = true });
+	processing = false;
+	if not ok then error(err, 0); end
+	-- Who has joined learns of the channels from the state
+	if change and address == jid and names_account(change, "add", username.."@"..host) then
+		local space = get_membership(username, jid);
+		if space and next(space.channels) == nil then check_space(username, jid); end
 	end
-	inspect(username, jid, stanza);
-	module:fire_event("message/bare", { origin = prosody.hosts[host], stanza = stanza, groups_checked = true });
-end
-
-local function last_seq(username, jid)
-	return (seq_store:get(username) or {})[jid];
-end
-
-local function entry_seq(stanza)
-	local entry = stanza:get_child("entry", xmlns_groups);
-	return entry and tonumber(entry.attr.seq);
 end
 
 local fetch;
 
 -- Processes what is in the buffer. Gaps up to the number 'skip' are final, others are fetched.
-local function drain(username, jid, buffer, skip)
+local function drain(username, address, buffer, skip)
 	local order = {};
 	for seq in pairs(buffer) do order[#order+1] = seq; end
 	table.sort(order);
+	local jid, lost = jid_bare(address), false;
 	for _, seq in ipairs(order) do
-		local last = last_seq(username, jid);
-		local group = load(username).groups[jid];
-		if not group or group.status ~= "member" then return; end
-		if last and seq > last + 1 then
-			if last + 1 > (skip or 0) then return fetch(username, jid, buffer); end
-			module:log("warn", "Entries %d to %d of %s are lost for %s", last + 1, seq - 1, jid, username);
-		end
+		local last = last_seq(username, address);
+		if not get_membership(username, jid) then return; end
 		local stanza = buffer[seq];
+		if last and seq > last + 1 and not lets_in(stanza, username.."@"..host) then
+			if last + 1 > (skip or 0) then return fetch(username, address, buffer); end
+			module:log("warn", "Entries %d to %d of %s are lost for %s", last + 1, seq - 1, address, username);
+			lost = true;
+		end
 		buffer[seq] = nil;
-		if not last or seq > last then process(username, jid, stanza, seq); end
+		if not last or seq > last then process(username, stanza, seq); end
+	end
+	local space = lost and get_membership(username, jid);
+	if space then
+		-- There may have been changes to the channels, so the full state is needed
+		space.version = nil;
+		store_space(username, jid, space);
+		check_space(username, jid);
 	end
 end
 
 -- Fetches the entries before the first one in the buffer, or up to 'last'
-function fetch(username, jid, buffer, last)
-	local key = username.." "..jid;
+function fetch(username, address, buffer, last)
+	local key = username.." "..address;
 	local f = fetches[key];
 	if f then
 		for seq, stanza in pairs(buffer) do f.buffer[seq] = stanza; end
 		return;
 	end
-	local first = last_seq(username, jid) + 1;
+	local first = (last_seq(username, address) or 0) + 1;
 	if not last then
 		for seq in pairs(buffer) do
 			if not last or seq - 1 < last then last = seq - 1; end
@@ -326,13 +475,13 @@ function fetch(username, jid, buffer, last)
 	end
 	f = { queryid = new_id(), results = {}, buffer = buffer, tries = 0 };
 	fetches[key] = f;
-	module:log("info", "Fetching entries %d to %d of %s for %s", first, last, jid, username);
+	module:log("info", "Fetching entries %d to %d of %s for %s", first, last, address, username);
 
 	local function finish()
 		fetches[key] = nil;
 		for seq, stanza in pairs(f.results) do f.buffer[seq] = f.buffer[seq] or stanza; end
-		-- What the group didn't return does not exist any more
-		drain(username, jid, f.buffer, last);
+		-- What the space didn't return does not exist any more
+		drain(username, address, f.buffer, last);
 	end
 
 	local function query(from)
@@ -341,7 +490,7 @@ function fetch(username, jid, buffer, last)
 				:tag("field", { var = "FORM_TYPE", type = "hidden" }):text_tag("value", xmlns_mam):up()
 				:tag("field", { var = "{"..xmlns_groups.."}first-seq" }):text_tag("value", ("%d"):format(from)):up()
 				:tag("field", { var = "{"..xmlns_groups.."}last-seq" }):text_tag("value", ("%d"):format(last)):up():up();
-		send_iq(username, jid, "set", el):next(function (reply)
+		send_iq(username, address, "set", el):next(function (reply)
 			local fin = reply:get_child("fin", xmlns_mam);
 			local highest = from - 1;
 			for seq in pairs(f.results) do if seq > highest then highest = seq; end end
@@ -351,7 +500,7 @@ function fetch(username, jid, buffer, last)
 			finish();
 		end):next(nil, function (e)
 			f.tries = f.tries + 1;
-			module:log("warn", "Could not fetch entries of %s for %s: %s", jid, username, type(e) == "table" and e.condition or e);
+			module:log("warn", "Could not fetch entries of %s for %s: %s", address, username, type(e) == "table" and e.condition or e);
 			if is_final(e) or f.tries >= 5 then return finish(); end
 			module:add_timer(30 * f.tries, function () query(from); end);
 		end);
@@ -359,68 +508,62 @@ function fetch(username, jid, buffer, last)
 	query(first);
 end
 
-function receive(username, jid, stanza)
+function receive(username, stanza)
 	local seq = entry_seq(stanza);
-	if not seq then return process(username, jid, stanza); end
-	local last = last_seq(username, jid);
+	if not seq then return process(username, stanza); end
+	local address, me = log_of(stanza), username.."@"..host;
+	local last = last_seq(username, address);
 	if last and seq <= last then
-		-- Received before. Our own message, repeated by the group because a client sent it
+		-- Received before. Our own message, repeated by the space because a client sent it
 		-- twice, still confirms it to the clients.
-		if stanza:get_child("entry", xmlns_groups).attr.actor == username.."@"..host then
+		if stanza:get_child("entry", xmlns_groups).attr.actor == me then
 			for _, session in ipairs(interested_sessions(username)) do session.send(stanza); end
 		end
 		return;
 	end
-	local f = fetches[username.." "..jid];
+	local f = fetches[username.." "..address];
 	if f then
 		f.buffer[seq] = stanza;
-	elseif last and seq > last + 1 then
-		fetch(username, jid, { [seq] = stanza });
+	elseif seq > (last or 0) + 1 and not lets_in(stanza, me) then
+		fetch(username, address, { [seq] = stanza });
 	else
-		process(username, jid, stanza, seq);
+		process(username, stanza, seq);
 	end
 end
 
 module:hook("message/bare", function (event)
 	local origin, stanza = event.origin, event.stanza;
-	if event.groups_checked then return; end
+	if event.spaces_checked then return; end
 	local from, to = stanza.attr.from, stanza.attr.to;
-	if not from or not to or jid_resource(from) or not from:find("@", 1, true) then return; end
+	if not from or not to or not from:find("@", 1, true) then return; end
 	local username = jid_split(to);
 
 	-- Results of our own archive queries
 	local f = fetches[username.." "..from];
 	local result = f and stanza:get_child("result", xmlns_mam);
 	if result then
-		local message = result.attr.queryid == f.queryid and result:find("{urn:xmpp:forward:0}forwarded/{jabber:client}message");
-		if not message and result.attr.queryid == f.queryid then
-			local forwarded = result:get_child("forwarded", "urn:xmpp:forward:0");
-			for _, child in ipairs(forwarded and forwarded.tags or {}) do
-				if child.name == "message" then message = child; end
+		local forwarded = result.attr.queryid == f.queryid and result:get_child("forwarded", xmlns_forward);
+		for _, message in ipairs(forwarded and forwarded.tags or {}) do
+			if message.name == "message" and message.attr.from and log_of(message) == from and entry_seq(message) then
+				message = st.clone(message);
+				message.attr.xmlns, message.attr.to = nil, to;
+				f.results[entry_seq(message)] = message;
 			end
-		end
-		local seq = message and message.attr.from == from and entry_seq(message);
-		if seq then
-			message = st.clone(message);
-			message.attr.xmlns, message.attr.to = nil, to;
-			f.results[seq] = message;
 		end
 		return true;
 	end
 
 	if stanza.attr.type ~= "groupchat" then return; end
 	if not user_exists(username, host) then return; end
-	local group = load(username).groups[from];
-	local w = waiting_for(username, from);
-	if w and not (group and group.status == "member") then
+	local jid = jid_bare(from);
+	if not get_membership(username, jid) then
+		local w = waiting_for(username, jid);
+		if not w then return fail(origin, stanza, "cancel", "item-not-found"); end
 		if #w.queue < 1000 then table.insert(w.queue, st.clone(stanza)); end
 		return true;
 	end
-	if not group or group.status ~= "member" then
-		return fail(origin, stanza, "cancel", "item-not-found");
-	end
 	if stanza:get_child("entry", xmlns_groups) then
-		receive(username, from, st.clone(stanza));
+		receive(username, st.clone(stanza));
 	else
 		module:log("warn", "Message without entry from %s", from);
 	end
@@ -428,62 +571,89 @@ module:hook("message/bare", function (event)
 end, 1);
 
 module:hook("archive-should-store", function (event)
+	if not processing then return; end
 	local stanza = event.stanza;
-	if stanza.attr.type ~= "groupchat" or not stanza.attr.from or jid_resource(stanza.attr.from) then return; end
-	local entry = stanza:get_child("entry", xmlns_groups);
-	if not entry then return; end
-	event.reason = "group entry";
-	return entry.attr.seq ~= nil or stanza:get_child("welcome", xmlns_mls) ~= nil;
+	event.reason = "space entry";
+	return stanza:get_child("entry", xmlns_groups).attr.seq ~= nil or stanza:get_child("welcome", xmlns_mls) ~= nil;
 end, 1);
 
 -- After mod_mam, before the default routing
 module:hook("message/bare", function (event)
-	if not event.groups_checked then return; end
+	if not event.spaces_checked then return; end
 	for _, session in ipairs(interested_sessions((jid_split(event.stanza.attr.to)))) do session.send(event.stanza); end
 	return true;
 end, -0.3);
 
--- Compares our position with that of the group (section 10.4)
-function check_group(username, jid)
-	local seen = last_seq(username, jid);
-	return send_iq(username, jid, "get", st.stanza("state", {
-		xmlns = xmlns_groups, since = seen and ("%d"):format(seen) or nil;
+-- Compares our list and our positions with those of the space (section 11.4)
+local checks = {}; -- by "user space"
+function check_space(username, jid)
+	local key = username.." "..jid;
+	local current = get_membership(username, jid);
+	if checks[key] or not current then return; end
+	checks[key] = true;
+	local me = username.."@"..host;
+	-- Without 'since', the reply has everything
+	local since = next(current.channels) and current.version;
+	send_iq(username, jid, "get", st.stanza("state", {
+		xmlns = xmlns_groups, since = since and ("%d"):format(since) or nil;
 	})):next(function (reply)
 		local state = reply:get_child("state", xmlns_groups);
-		local group = load(username).groups[jid];
-		if not state or not group or group.status ~= "member" then return; end
-		local info = get_child(state, "info");
-		if info then
-			local name = get_child(info, "name");
+		local space = get_membership(username, jid);
+		if not state or not space then return; end
+		local complete = state.attr.since == nil;
+		local changed = false;
+		if complete then
+			local info = get_child(state, "info");
+			local name = info and get_child(info, "name");
 			name = short_name(name and name:get_text());
-			if name ~= group.name then
-				group.name = name;
-				set_group(username, jid, group);
-			end
+			if name ~= space.name then space.name, changed = name, true; end
+			-- Otherwise, the changes are still to come as entries of the log
+			space.version = tonumber(state.attr.version);
 		end
-		local seq = tonumber(state.attr.seq);
-		if not seq then return; end
-		if not last_seq(username, jid) then
-			-- Our first entry is the one that made us a member
-			for member in state:childtags("member") do
-				if member.attr.jid == username.."@"..host and tonumber(member.attr.since) then
-					local seqs = seq_store:get(username) or {};
-					seqs[jid] = tonumber(member.attr.since) - 1;
-					seq_store:set(username, seqs);
+
+		local positions = { { address = jid, last = tonumber(state.attr.seq) } };
+		for member in state:childtags("member") do
+			if member.attr.jid == me then positions[1].since = tonumber(member.attr.since); end
+		end
+		-- Private channels are in every reply, open ones only in a complete one
+		local seen = {};
+		for el in state:childtags("channel") do
+			local id = el.attr.id or "";
+			local private = el.attr.private == "true" or el.attr.private == "1";
+			local mine, from = in_audience(el, me);
+			if mine or not private then -- admins also see private channels that they can't read
+				seen[id] = true;
+				changed = update_channel(space, el, true) or changed;
+				if private and space.channels[id] then
+					space.channels[id].version = tonumber(el.attr.version);
+					positions[#positions+1] = { address = jid.."/"..id, since = from, last = tonumber(el.attr.seq) };
 				end
 			end
 		end
-		local last = last_seq(username, jid);
-		if last and last < seq and not fetches[username.." "..jid] then
-			fetch(username, jid, {}, seq);
+		for id, channel in pairs(space.channels) do
+			if not seen[id] and (complete or channel.private) then
+				drop_channel(space, username, jid, id);
+				changed = true;
+			end
 		end
-	end):next(nil, function (e)
+		(changed and set_space or store_space)(username, jid, space);
+
+		for _, p in ipairs(positions) do
+			-- Our first entry is the one that let us in
+			if not last_seq(username, p.address) and p.since then set_seq(username, p.address, p.since - 1); end
+			local last = last_seq(username, p.address);
+			if last and p.last and last < p.last and not fetches[username.." "..p.address] then
+				fetch(username, p.address, {}, p.last);
+			end
+		end
+	end):next(function () checks[key] = nil; end, function (e)
+		checks[key] = nil;
 		if is_final(e) and e.condition ~= "gone" then
-			local group = load(username).groups[jid];
-			-- Between an accepted offer and the first entry, the group does not know us yet
-			if group and group.status == "member" and (group.time or 0) < now() - 3600 and not waiting_for(username, jid) then
+			local space = get_membership(username, jid);
+			-- Between an accepted offer and the first entry, the space does not know us yet
+			if space and (space.time or 0) < now() - 3600 and not waiting_for(username, jid) then
 				module:log("info", "%s is not a member of %s any more", username, jid);
-				set_group(username, jid, nil);
+				set_space(username, jid, nil);
 			end
 			return;
 		end
@@ -491,12 +661,86 @@ function check_group(username, jid)
 	end);
 end
 
+-- The archive of a single channel (section 11.3)
+--
+-- mod_mam stores and searches messages by the bare JID, so it would return all channels of
+-- the space. For the address of a channel, the messages are therefore picked out here.
+local channel_query_form = dataform {
+	{ name = "FORM_TYPE", type = "hidden", value = xmlns_mam };
+	{ name = "with", type = "jid-single" };
+	{ name = "start", type = "text-single", datatype = "xs:dateTime" };
+	{ name = "end", type = "text-single", datatype = "xs:dateTime" };
+	{ name = "before-id", type = "text-single" };
+	{ name = "after-id", type = "text-single" };
+	{ name = "ids", type = "list-multi" };
+};
+local max_results = module:get_option_number("max_archive_query_results", 50);
+
+module:hook("iq-set/self/"..xmlns_mam..":query", function (event)
+	local origin, stanza = event.origin, event.stanza;
+	local query = stanza.tags[1];
+	local form = query:get_child("x", "jabber:x:data");
+	if not form then return; end
+	local fields = channel_query_form:data(form);
+	local address = fields and fields.with;
+	local jid = address and jid_resource(address) and jid_bare(address);
+	if not jid then return; end
+	local data = load(origin.username);
+	if not data.spaces[jid] and not data.gone[jid] then return; end -- not a space
+
+	origin.mam_requested = true;
+	local set = rsm.get(query) or {};
+	local max = math.min(set.max or 20, max_results);
+	local reverse = set.before and true or false;
+	local before = type(set.before) == "string" and set.before or fields["before-id"];
+	local after = set.after or fields["after-id"];
+	local results, more, step = {}, false, 200;
+	repeat
+		local iter, err = archive:find(origin.username, {
+			with = jid, start = fields.start, ["end"] = fields["end"], ids = fields.ids;
+			before = before, after = after, reverse = reverse, limit = step;
+		});
+		if not iter then
+			if err == "item-not-found" then return fail(origin, stanza, "modify", err); end
+			return fail(origin, stanza, "cancel", "internal-server-error");
+		end
+		local count, last = 0, nil;
+		for id, message, when in iter do
+			count, last = count + 1, id;
+			if not st.is_stanza(message) then message = st.deserialize(message); end
+			if message.attr.from == address and not more then
+				if #results == max then more = true; else results[#results+1] = { id, message, when }; end
+			end
+		end
+		if reverse then before = last; else after = last; end
+	until more or count < step or fields.ids
+
+	local first, last = results[1], results[#results];
+	if reverse then first, last = last, first; end
+	local flip = reverse;
+	if query:get_child("flip-page") then flip = not flip; end
+	for i = 1, #results do
+		local item = results[flip and #results + 1 - i or i];
+		local message = st.clone(item[2]);
+		message.attr.xmlns = "jabber:client";
+		origin.send(st.message({ to = stanza.attr.from, from = stanza.attr.to })
+			:tag("result", { xmlns = xmlns_mam, queryid = query.attr.queryid, id = item[1] })
+				:tag("forwarded", { xmlns = xmlns_forward })
+					:tag("delay", { xmlns = "urn:xmpp:delay", stamp = datetime.datetime(math.floor(item[3])) }):up()
+					:add_child(message));
+	end
+	origin.send(st.reply(stanza)
+		:tag("fin", { xmlns = xmlns_mam, complete = not more and "true" or nil })
+			:add_child(rsm.generate { first = first and first[1], last = last and last[1] }));
+	return true;
+end, 1);
+
 local function each_member(callback)
 	local users = {};
 	for username in store:users() do users[#users+1] = username; end
 	for _, username in ipairs(users) do
-		for jid, group in pairs(load(username).groups) do
-			if group.status == "member" then callback(username, jid, group); end
+		for jid, space in pairs(load(username).spaces) do
+			if space.status == "member" then callback(username, jid, space); end
 		end
 	end
 end
@@ -512,13 +756,13 @@ local function check_all(domain)
 		for _ = 1, 20 do
 			local item = table.remove(check_queue);
 			if not item then return; end
-			check_group(item[1], item[2]);
+			check_space(item[1], item[2]);
 		end
 		return #check_queue > 0 and 1 or nil;
 	end);
 end
 module:add_timer(module:get_option_number("account_groups_startup_check", 30), function () check_all(); end);
-module:daily("Look for missing group entries", function () check_all(); end);
+module:daily("Look for missing space entries", function () check_all(); end);
 
 local recently_checked = cache.new(1000);
 module:hook("s2sin-established", function (event)
@@ -528,37 +772,49 @@ module:hook("s2sin-established", function (event)
 	module:add_timer(5, function () check_all(domain); end);
 end);
 
--- Requests from clients (section 8) -------------------------------------------------
+-- Requests from clients (section 9) -------------------------------------------------
 
 local client = {};
 
-client["get:groups"] = function (origin, stanza, username, el)
-	origin.groups_interested = true;
+client["get:spaces"] = function (origin, stanza, username, el)
+	origin.spaces_interested = true;
 	drop_expired(username);
 	local data = load(username);
 	local known = tonumber(el.attr.ver);
 	local partial = known and known <= data.ver and known > 0;
-	local list = st.stanza("groups", { xmlns = xmlns_groups, ver = ("%d"):format(data.ver), partial = partial and "true" or nil });
-	for jid, group in pairs(data.groups) do
-		if not partial or group.ver > known then list:add_child(group_element(jid, group)); end
+	local list = st.stanza("spaces", { xmlns = xmlns_groups, ver = ("%d"):format(data.ver), partial = partial and "true" or nil });
+	for jid, space in pairs(data.spaces) do
+		if not partial or space.ver > known then list:add_child(space_element(jid, space)); end
 	end
 	if partial then
 		for jid, ver in pairs(data.gone) do
-			if ver > known then list:add_child(group_element(jid, { status = "none" })); end
+			if ver > known then list:add_child(space_element(jid, { status = "none" })); end
 		end
 	end
 	origin.send(st.reply(stanza):add_child(list));
 end
 
-client["set:group"] = function (origin, stanza, username, el)
+client["set:space"] = function (origin, stanza, username, el)
 	local jid = jid_prep(el.attr.jid);
-	local group = jid and load(username).groups[jid];
-	if not group or group.status ~= "member" then return fail(origin, stanza, "cancel", "item-not-found"); end
-	local settings = get_child(el, "settings");
-	if not settings then return fail(origin, stanza, "modify", "bad-request"); end
-	if #tostring(settings) > 10000 then return fail(origin, stanza, "modify", "not-acceptable", "Settings are too large"); end
-	group.settings = st.preserialize(st.clone(settings));
-	set_group(username, jid, group);
+	local space = jid and load(username).spaces[jid];
+	if not space or space.status ~= "member" then return fail(origin, stanza, "cancel", "item-not-found"); end
+	-- Settings of the space and of its channels; those that are not in the request stay
+	local targets = { { space, get_child(el, "settings") } };
+	for child in el:childtags("channel") do
+		local channel = space.channels[child.attr.id or ""];
+		if not channel then return fail(origin, stanza, "cancel", "item-not-found", "Unknown channel"); end
+		table.insert(targets, { channel, get_child(child, "settings") });
+	end
+	local found = false;
+	for _, target in ipairs(targets) do
+		local settings = target[2];
+		if settings then
+			if #tostring(settings) > 10000 then return fail(origin, stanza, "modify", "not-acceptable", "Settings are too large"); end
+			target[1].settings, found = st.preserialize(st.clone(settings)), true;
+		end
+	end
+	if not found then return fail(origin, stanza, "modify", "bad-request"); end
+	set_space(username, jid, space);
 	origin.send(st.reply(stanza));
 end
 
@@ -576,41 +832,51 @@ client["set:create"] = function (origin, stanza, username, el)
 		end
 		local info = get_child(el, "info");
 		local name = info and get_child(info, "name");
-		set_group(username, jid, { status = "member", name = short_name(name and name:get_text()) });
+		local space = { status = "member", name = short_name(name and name:get_text()), channels = {} };
+		-- The result has the IDs in the order of the request
+		local requested, n = {}, 0;
+		for channel in el:childtags("channel") do requested[#requested+1] = channel; end
+		for channel in created:childtags("channel") do
+			n = n + 1;
+			local attr = { id = channel.attr.id };
+			for key in pairs(channel_defaults) do attr[key] = requested[n] and requested[n].attr[key]; end
+			update_channel(space, st.stanza("channel", attr), true);
+		end
+		set_space(username, jid, space);
 		origin.send(st.reply(stanza):add_child(st.clone(created)));
 	end):next(nil, function (e) fail_with(origin, stanza, e); end):next(done, done);
 end
 
 client["set:accept"] = function (origin, stanza, username, el)
 	drop_expired(username);
-	local jid = jid_prep(el.attr.group);
-	local group = jid and load(username).groups[jid];
-	if not group or group.status ~= "invited" then return fail(origin, stanza, "cancel", "item-not-found"); end
+	local jid = jid_prep(el.attr.space);
+	local space = jid and load(username).spaces[jid];
+	if not space or space.status ~= "invited" then return fail(origin, stanza, "cancel", "item-not-found"); end
 	local done = wait_for(username, jid);
 	send_iq(username, jid, "set", st.stanza("accept", { xmlns = xmlns_groups, name = el.attr.name })):next(function ()
-		set_group(username, jid, { status = "member", name = group.name });
+		set_space(username, jid, { status = "member", name = space.name });
 		origin.send(st.reply(stanza));
 		done();
-		check_group(username, jid);
+		check_space(username, jid);
 	end):next(nil, function (e)
-		if is_final(e) then set_group(username, jid, nil); end -- withdrawn or expired
+		if is_final(e) then set_space(username, jid, nil); end -- withdrawn or expired
 		done();
 		fail_with(origin, stanza, e);
 	end);
 end
 
 client["set:decline"] = function (origin, stanza, username, el)
-	local jid = jid_prep(el.attr.group);
-	local group = jid and load(username).groups[jid];
-	if not group or group.status ~= "invited" then return fail(origin, stanza, "cancel", "item-not-found"); end
-	set_group(username, jid, nil);
+	local jid = jid_prep(el.attr.space);
+	local space = jid and load(username).spaces[jid];
+	if not space or space.status ~= "invited" then return fail(origin, stanza, "cancel", "item-not-found"); end
+	set_space(username, jid, nil);
 	origin.send(st.reply(stanza));
 end
 
 client["set:join"] = function (origin, stanza, username, el)
-	local jid = jid_prep(el.attr.group);
+	local jid = jid_prep(el.attr.space);
 	if not jid or not jid:find("@", 1, true) or jid_resource(jid) then return fail(origin, stanza, "modify", "bad-request"); end
-	local before = load(username).groups[jid];
+	local before = load(username).spaces[jid];
 	if before and before.status == "member" then
 		origin.send(st.reply(stanza):tag("joined", { xmlns = xmlns_groups, status = "member" }));
 		return;
@@ -619,13 +885,13 @@ client["set:join"] = function (origin, stanza, username, el)
 	send_iq(username, jid, "set", st.stanza("join", { xmlns = xmlns_groups, token = el.attr.token, name = el.attr.name })):next(function (reply)
 		local joined = reply:get_child("joined", xmlns_groups);
 		local status = joined and joined.attr.status == "member" and "member" or "requested";
-		local current = load(username).groups[jid];
+		local current = load(username).spaces[jid];
 		if not (current and current.status == "member") then -- may have been approved already
-			set_group(username, jid, { status = status, name = before and before.name });
+			set_space(username, jid, { status = status, name = before and before.name });
 		end
 		origin.send(st.reply(stanza):tag("joined", { xmlns = xmlns_groups, status = status }));
 		done();
-		if status == "member" then check_group(username, jid); end
+		if status == "member" then check_space(username, jid); end
 	end):next(nil, function (e)
 		done();
 		fail_with(origin, stanza, e);
@@ -642,20 +908,20 @@ local function send_leave(username, jid)
 end
 
 local function leave(username, jid)
-	local data = set_group(username, jid, nil);
+	local data = set_space(username, jid, nil);
 	data.leaving[jid] = true;
 	save(username, data);
 	send_leave(username, jid);
 end
 
 client["set:leave"] = function (origin, stanza, username, el)
-	local jid = jid_prep(el.attr.group);
-	if not jid or not load(username).groups[jid] then return fail(origin, stanza, "cancel", "item-not-found"); end
+	local jid = jid_prep(el.attr.space);
+	if not jid or not load(username).spaces[jid] then return fail(origin, stanza, "cancel", "item-not-found"); end
 	origin.send(st.reply(stanza));
 	leave(username, jid);
 end
 
-module:hourly("Repeat departures from groups", function ()
+module:hourly("Repeat departures from spaces", function ()
 	local users = {};
 	for username in store:users() do users[#users+1] = username; end
 	for _, username in ipairs(users) do
@@ -663,9 +929,9 @@ module:hourly("Repeat departures from groups", function ()
 	end
 end);
 
--- Requests from groups ---------------------------------------------------------------
+-- Requests from spaces ---------------------------------------------------------------
 
-local from_group = {};
+local from_space = {};
 
 local offer_throttles = cache.new(10000);
 
@@ -683,10 +949,10 @@ local function trusts(username, inviter)
 	return item and (item.subscription == "both" or item.subscription == "to");
 end
 
-from_group["set:offer"] = function (origin, stanza, username, el)
+from_space["set:offer"] = function (origin, stanza, username, el)
 	local jid = stanza.attr.from;
 	local data = load(username);
-	local group = data.groups[jid];
+	local space = data.spaces[jid];
 	local inviter = jid_prep(el.attr.inviter);
 	inviter = inviter and jid_bare(inviter);
 	local function reply(status)
@@ -697,12 +963,12 @@ from_group["set:offer"] = function (origin, stanza, username, el)
 	local info = get_child(el, "info");
 	local name = info and get_child(info, "name");
 	name = short_name(name and name:get_text());
-	if group and group.status == "member" then
+	if space and space.status == "member" then
 		return reply("accepted");
-	elseif group and group.status == "requested" or inviter and trusts(username, inviter) then
+	elseif space and space.status == "requested" or inviter and trusts(username, inviter) then
 		data.leaving[jid] = nil;
 		save(username, data);
-		set_group(username, jid, { status = "member", name = name });
+		set_space(username, jid, { status = "member", name = name });
 		return reply("accepted");
 	end
 
@@ -714,17 +980,26 @@ from_group["set:offer"] = function (origin, stanza, username, el)
 	local expires = datetime.parse(el.attr.expires or "");
 	if expires and expires <= now() then return reply("pending"); end
 	local count = 0;
-	for _, g in pairs(data.groups) do if g.status == "invited" then count = count + 1; end end
-	if not group and (count >= max_invitations or not limit:poll(1)) then
+	for _, g in pairs(data.spaces) do if g.status == "invited" then count = count + 1; end end
+	if not space and (count >= max_invitations or not limit:poll(1)) then
 		module:log("info", "Discarded an invitation of %s to %s", username, jid);
 	else
-		set_group(username, jid, { status = "invited", name = name, inviter = inviter, expires = expires });
+		set_space(username, jid, { status = "invited", name = name, inviter = inviter, expires = expires });
 	end
 	return reply("pending");
 end
 
-from_group["set:removed"] = function (origin, stanza, username)
-	set_group(username, stanza.attr.from, nil);
+from_space["set:removed"] = function (origin, stanza, username, el)
+	local jid, id = stanza.attr.from, el.attr.channel;
+	if not id then
+		set_space(username, jid, nil);
+	else
+		local space = get_membership(username, jid);
+		if space and space.channels[id] then
+			drop_channel(space, username, jid, id);
+			set_space(username, jid, space);
+		end
+	end
 	origin.send(st.reply(stanza));
 end
 
@@ -736,11 +1011,11 @@ module:hook("iq/bare", guard(function (event)
 	local username = stanza.attr.to and jid_split(stanza.attr.to) or origin.username;
 	if not user_exists(username, host) then return fail(origin, stanza, "cancel", "item-not-found"); end
 
-	if from_group[request] then
+	if from_space[request] then
 		if jid_resource(stanza.attr.from) or not stanza.attr.from:find("@", 1, true) then
 			return fail(origin, stanza, "auth", "forbidden");
 		end
-		from_group[request](origin, stanza, username, el);
+		from_space[request](origin, stanza, username, el);
 		return true;
 	end
 	if origin.type ~= "c2s" or origin.username ~= username or origin.host ~= host then
@@ -751,28 +1026,28 @@ module:hook("iq/bare", guard(function (event)
 	return true;
 end), 1);
 
--- Blocking a group's address amounts to leaving it (section 13)
+-- Blocking a space's address amounts to leaving it (section 14)
 module:hook("iq-set/self/urn:xmpp:blocking:block", function (event)
 	local username = event.origin.username;
-	local groups = load(username).groups;
+	local spaces = load(username).spaces;
 	for item in event.stanza.tags[1]:childtags("item") do
 		local jid = jid_prep(item.attr.jid);
-		if jid and groups[jid] then
-			if groups[jid].status == "invited" then set_group(username, jid, nil); else leave(username, jid); end
+		if jid and spaces[jid] then
+			if spaces[jid].status == "invited" then set_space(username, jid, nil); else leave(username, jid); end
 		end
 	end
 end, 1);
 
 -- Maintenance --------------------------------------------------------------------------
 
-module:hourly("Drop expired invitations to groups", function ()
+module:hourly("Drop expired invitations to spaces", function ()
 	local users = {};
 	for username in store:users() do users[#users+1] = username; end
 	for _, username in ipairs(users) do drop_expired(username); end
 end);
 
--- Each entry says when it expires, so this also works for groups that the user has left
-module:hourly("Delete expired group messages", function ()
+-- Each entry says when it expires, so this also works for spaces that the user has left
+module:hourly("Delete expired space messages", function ()
 	local users = {};
 	for username in expiry_store:users() do users[#users+1] = username; end
 	for _, username in ipairs(users) do
@@ -795,7 +1070,7 @@ end);
 
 module:hook_global("user-deleted", function (event)
 	if event.host ~= host then return; end
-	for jid in pairs(load(event.username).groups) do
+	for jid in pairs(load(event.username).spaces) do
 		send_iq(event.username, jid, "set", st.stanza("leave", { xmlns = xmlns_groups })):next(nil, function () end);
 	end
 	store:set(event.username, nil);

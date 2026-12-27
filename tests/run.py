@@ -43,7 +43,7 @@ async def main():
             print(f"ok    {name} ({time.time() - t:.1f} s)", flush=True)
         except Exception as e:
             failed.append(name)
-            print(f"FAIL  {name}: {e!r}\n" + "".join(traceback.format_exc().splitlines(True)[-7:]), flush=True)
+            print(f"FAIL  {name}: {e!r}\n" + "".join(traceback.format_exc().splitlines(True)[-14:]), flush=True)
 
     # Tests that restart a server run alone, after the others
     alone = {n for n in chosen if n.startswith("restart")}

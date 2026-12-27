@@ -33,6 +33,8 @@ local max_devices = module:get_option_number("mls_max_devices", 20);
 local max_key_packages = module:get_option_number("mls_max_key_packages", 200);
 local allow_strangers = module:get_option_boolean("mls_allow_strangers", true);
 local claims_per_hour = module:get_option_number("mls_claims_per_hour", 30);
+-- A space claims once for each private channel, all from the same address
+local space_claims_per_hour = module:get_option_number("mls_space_claims_per_hour", 300);
 
 local accounts = module:open_store("mls_account");
 local packages = module:open_store("mls_key_packages");
@@ -456,7 +458,7 @@ local function peer_in_roster(username, jid)
 	return item and item.subscription ~= "none";
 end
 
--- 'with' is the other account of a one-on-one chat, or nil for groups
+-- 'with' is the other account of a one-on-one chat, or nil for spaces
 local function may_claim(username, from, with)
 	if not with then
 		return module:fire_event("mls-authorize-claim", { username = username, from = from }) == true;
@@ -470,13 +472,16 @@ local function handle_claim(username, stanza)
 	local from = stanza.attr.from;
 	local claim = stanza.tags[1];
 	local reply = st.stanza("claimed", { xmlns = xmlns_mls });
-	local key = username.." "..from;
+	local allowed = may_claim(username, from, claim.attr.with);
+	-- Only a space from the user's list gets the higher limit
+	local by_space = allowed and not claim.attr.with;
+	local key = username.." "..from..(by_space and " space" or "");
 	local limit = claim_throttles:get(key);
 	if not limit then
-		limit = throttle.create(claims_per_hour, 3600);
+		limit = throttle.create(by_space and space_claims_per_hour or claims_per_hour, 3600);
 		claim_throttles:set(key, limit);
 	end
-	if not limit:poll(1) or not may_claim(username, from, claim.attr.with) then
+	if not limit:poll(1) or not allowed then
 		module:log("info", "Refused claim for %s by %s", username, from);
 		return reply;
 	end
