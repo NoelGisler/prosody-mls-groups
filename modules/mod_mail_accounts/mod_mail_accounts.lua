@@ -1,8 +1,8 @@
--- Mail Topics (urn:xmpp:mail-topics:0), the user's own server
+-- Mail Topics (urn:xmpp:mail-topics:1), the user's own server
 --
--- Keeps the keys, the mailbox, the settings and the backup of its users, leaves topics
+-- Keeps the wrapped keys, the mailbox, the settings and the backup of its users, leaves topics
 -- for them, and tells their correspondents if one of them has lost all access.
--- Load it on a VirtualHost. The topics are hosted by mod_mail_service, here or elsewhere.
+-- Load it on a VirtualHost. It needs mod_mls there, which knows the user's devices. The topics are hosted by mod_mail_service, here or elsewhere.
 
 local st = require "util.stanza";
 local promise = require "util.promise";
@@ -21,8 +21,10 @@ local host = module.host;
 local bare_sessions = prosody.bare_sessions;
 local mail = module:require "mod_mail_service/mail_common";
 local xmlns_mail, mkerr, bad, unknown = mail.xmlns, mail.error, mail.bad, mail.unknown;
-local child, each, int, elem = mail.child, mail.each, mail.int, mail.el;
+local each, int, elem = mail.each, mail.int, mail.el;
+local xmlns_mls = "urn:xmpp:mls:0";
 
+module:depends("mls");
 mail.serve_blobs("/mail");
 
 local retention_days = module:get_option_number("mail_retention_days", 30);
@@ -32,27 +34,33 @@ local max_letter = module:get_option_number("mail_max_letter", 4 * 1024 * 1024);
 local max_file = module:get_option_number("mail_max_file", 100 * 1024 * 1024);
 local max_private = module:get_option_number("mail_max_private_size", 1024 * 1024);
 local stranger_topics_per_day = module:get_option_number("mail_stranger_topics_per_day", 30);
-local lookups_per_hour = module:get_option_number("mail_directory_lookups_per_hour", 60);
+local invitations_per_hour = module:get_option_number("mail_invitations_per_hour", 60); -- by one author, or for one topic
+local max_topic_keys = module:get_option_number("mail_max_topic_keys", 100000);
+local delivery_days = 30; -- a letter can take so long after its key
 local repeat_days = 35; -- how long departures and notices are repeated, at least 30 days
-local max_page, max_page_bytes = 100, 400000;
+local max_page, max_page_bytes, max_page_keys = 100, 400000, 500;
 
 if unfetched ~= "keep" and unfetched ~= "delete" then error("mail_unfetched has to be \"keep\" or \"delete\""); end
 
-local key_store = module:open_store("mail_keys"); -- { certificate, fingerprint, earlier = { [fingerprint] = certificate }, backup, link }
-local private_store = module:open_store("mail_private"); -- { version, data }
-local meta_store = module:open_store("mail_mailbox"); -- { cursor (the last one), fetched, purged (the last one that was deleted) }
-local index_store = module:open_store("mail_index"); -- by user: { [cursor] = what is described below }
-local index_map = module:open_store("mail_index", "map");
-local item_store = module:open_store("mail_items"); -- by "user/hash of the topic/ID of the entry"
-local settings_store = module:open_store("mail_settings"); -- by user: { [topic] = { muted, accepted, keep, read = { [side or "main"] = ID } } }
-local settings_map = module:open_store("mail_settings", "map");
-local left_store = module:open_store("mail_left"); -- by user: { [topic] = { time, block, pending, told } }
-local left_map = module:open_store("mail_left", "map");
-local author_store = module:open_store("mail_correspondents"); -- by user: { [jid] = true }
-local author_map = module:open_store("mail_correspondents", "map");
-local notice_store = module:open_store("mail_notices"); -- by user: { time, stamp, to = { [jid] = true } }
+local key_store = module:open_store("mail1_keys"); -- { id, backup }
+local topic_key_store = module:open_store("mail1_topic_keys"); -- by user: { ["group-id epoch"] = { topic, side, id (of the mail key), key, n (order of storing), time } }
+local topic_key_map = module:open_store("mail1_topic_keys", "map");
+local private_store = module:open_store("mail1_private"); -- { version, data }
+local meta_store = module:open_store("mail1_mailbox"); -- { cursor (the last one), fetched, purged (the last one that was deleted) }
+local index_store = module:open_store("mail1_index"); -- by user: { [cursor] = what is described below }
+local index_map = module:open_store("mail1_index", "map");
+local item_store = module:open_store("mail1_items"); -- by "user/hash of the topic/ID of the entry"
+local settings_store = module:open_store("mail1_settings"); -- by user: { [topic] = { muted, accepted, keep, read = { [side or "main"] = ID } } }
+local settings_map = module:open_store("mail1_settings", "map");
+local member_store = module:open_store("mail1_member"); -- by user: { [topic] = time of the record since which we know it }
+local member_map = module:open_store("mail1_member", "map");
+local left_store = module:open_store("mail1_left"); -- by user: { [topic] = { time, block, pending, told } }
+local left_map = module:open_store("mail1_left", "map");
+local author_store = module:open_store("mail1_correspondents"); -- by user: { [jid] = true }
+local author_map = module:open_store("mail1_correspondents", "map");
+local notice_store = module:open_store("mail1_notices"); -- by user: { time, stamp, to = { [jid] = true } }
 
-local all_stores = { key_store, private_store, meta_store, index_store, settings_store, left_store, author_store, notice_store };
+local all_stores = { key_store, topic_key_store, private_store, meta_store, index_store, settings_store, member_store, left_store, author_store, notice_store };
 
 local function must(what, ok, err)
 	if not ok then error("Could not store "..what..": "..tostring(err)); end
@@ -96,7 +104,7 @@ local function sessions_of(username)
 	return user and user.sessions or {};
 end
 
--- 'only_mail' leaves out clients that have shown no sign of knowing mail or of being available
+-- Tells all clients that have shown a sign of knowing mail or of being available
 local function tell_sessions(username, el, except)
 	local bare, told = username.."@"..host, false;
 	for _, session in pairs(sessions_of(username)) do
@@ -108,104 +116,37 @@ local function tell_sessions(username, el, except)
 	return told;
 end
 
--- Keys (section 6) ------------------------------------------------------------------
+-- The mail key (section 6) ------------------------------------------------------------------
 
--- The fingerprint of a certificate, which is a hash of its first packet. Only what the
--- specification allows is accepted: a version 6 key for Ed25519.
-local function fingerprint_of(certificate)
-	local tag, length = certificate:byte(1, 2);
-	if tag ~= 0xc6 or length ~= 42 or #certificate < 44 or certificate:byte(3) ~= 6 or certificate:byte(8) ~= 27 then return nil; end
-	return hashes.sha256("\155\0\0\0\42"..certificate:sub(3, 44), true);
-end
+local notify_correspondents, note_private, forget_all_keys; -- defined below
 
-local function base64_child(el, name, max)
-	local c = child(el, name);
-	if not c then return nil; end
-	local raw = mail.decode(c:get_text());
-	if not raw then error(bad("Invalid Base64 in <"..name.."/>")); end
-	if #raw > max then error(mkerr("modify", "policy-violation", nil, "Too large")); end
-	return base64.encode(raw), raw, c;
-end
-
-local function certificate_element(certificate) return elem("certificate"):text(certificate); end
-
-local notify_correspondents, note_private; -- defined below
-
-local function set_keys(el, username, origin)
+local function get_mail_key(_, username)
 	local data = read(key_store, username);
-	local certificate, raw = base64_child(el, "certificate", 16384);
-	local backup = base64_child(el, "key-backup", 262144);
-	local statement, _, link = base64_child(el, "key-link", 4096);
-	local replace = el.attr.replace;
+	if not data then return elem("mail-key"); end
+	return elem("mail-key", { id = data.id }):text(data.backup);
+end
+
+local function set_mail_key(el, username, origin)
+	local id, backup, replace = el.attr.id, mail.decode(el:get_text()), el.attr.replace;
+	if not mail.is_id(id) then error(bad("Invalid 'id'")); end
+	-- Nonce, tag, and ID and key once or twice. Longer ones leave room for other ways to encrypt it.
+	if not backup or #backup < 76 or #backup > 1024 then error(bad("Invalid backup of the key")); end
 	if replace and replace ~= "stolen" and replace ~= "lost" then error(bad("Invalid 'replace'")); end
-	local changed = false;
-	if certificate then
-		local fingerprint = fingerprint_of(raw);
-		if not fingerprint then error(mkerr("modify", "not-acceptable", nil, "Unsupported kind of key")); end
-		if not data then
-			data = { certificate = certificate, fingerprint = fingerprint, earlier = {} };
-		elseif data.fingerprint == fingerprint then
-			data.certificate = certificate;
-		elseif not replace then
-			error(mkerr("cancel", "conflict", nil, "The account has another key"));
-		else
-			data.earlier[data.fingerprint] = data.certificate;
-			data.certificate, data.fingerprint, data.link = certificate, fingerprint, nil;
-			data.backup = nil; -- belongs to the old key
-			changed = true;
-		end
-	elseif not data then
-		error(mkerr("cancel", "item-not-found", nil, "There is no certificate"));
+	local data = read(key_store, username);
+	local changed = data ~= nil and data.id ~= id;
+	if changed and (not replace or replace == "stolen" and el.attr.previous ~= data.id) then
+		error(mkerr("cancel", "conflict", nil, "The account has another mail key"));
 	end
-	data.backup = backup or data.backup;
-	if statement then
-		local by_mail, by_chat = mail.decode(link.attr.mail), mail.decode(link.attr.chat);
-		if not by_mail or not by_chat or #by_mail > 2048 or #by_chat ~= 64 then error(bad("Invalid signature in <key-link/>")); end
-		data.link = { statement = statement, mail = base64.encode(by_mail), chat = base64.encode(by_chat) };
-	end
-	must("the keys of "..username, key_store:set(username, data));
+	must("the mail key of "..username, key_store:set(username, { id = id, backup = base64.encode(backup) }));
 	if changed then
 		module:log("info", "%s has a new mail key (%s)", username, replace);
-		tell_sessions(username, certificate_element(certificate), origin);
-		if replace == "lost" then notify_correspondents(username); end
+		tell_sessions(username, elem("mail-key", { id = id }), origin);
+		if replace == "lost" then
+			forget_all_keys(username);
+			notify_correspondents(username);
+		end
 	end
 	return true;
-end
-
-local function link_element(link)
-	return elem("key-link", { mail = link.mail, chat = link.chat }):text(link.statement);
-end
-
-local function get_keys(_, username)
-	local data = read(key_store, username);
-	local reply = elem("keys");
-	if data then
-		reply:add_child(certificate_element(data.certificate));
-		if data.backup then reply:text_tag("key-backup", data.backup); end
-		if data.link then reply:add_child(link_element(data.link)); end
-	end
-	return reply;
-end
-
-local function is_blocked_topic(username, topic)
-	local left = topic and left_map:get(username, topic);
-	return left and left.block or false;
-end
-
-local function get_certificate(el, username)
-	local data = read(key_store, username);
-	local fingerprint = el.attr.fingerprint;
-	if not data or is_blocked_topic(username, el.attr.topic) then error(unknown()); end
-	local certificate = data.certificate;
-	if fingerprint and fingerprint ~= data.fingerprint then certificate = data.earlier[fingerprint]; end
-	if not certificate then error(unknown()); end
-	return certificate_element(certificate);
-end
-
-local function get_link(_, username)
-	local data = read(key_store, username);
-	if not data or not data.link then error(unknown()); end
-	return link_element(data.link);
 end
 
 local function get_private(_, username)
@@ -229,8 +170,8 @@ end
 -- The mailbox (section 9.2) -------------------------------------------------------------
 --
 -- The index has a description for each cursor:
---   kind = "entry": topic, id, time, size, side, prev, first (nothing before it is missing),
---                   missing (it has no letter), backup (it is kept)
+--   kind = "entry": topic, id, time, size, side, prev, first (nothing before it is missing), key (name of
+--                   the topic key of its letter), missing (it has no letter), backup (it is kept)
 --   kind = "topic": topic (its settings, always the current ones)
 --   kind = "private": the version of the private data, always the current one
 --   kind = "lost":  account, stamp, time
@@ -245,6 +186,8 @@ local function name_of_item(item)
 	return item.topic and name_of(item.topic, item.id) or item.kind == "private" and "private" or nil;
 end
 
+local function key_name(gid, epoch) return gid.." "..int(epoch); end
+
 -- Name of an entry in the store, and as the owner of files
 local function item_key(username, topic, id)
 	return username.."/"..hashes.sha1(topic, true):sub(1, 20).."/"..mail.to_hex(id);
@@ -254,7 +197,8 @@ local function get_box(username)
 	local box = boxes[username];
 	if not box then
 		local meta = read(meta_store, username) or {};
-		box = { username = username, cursor = meta.cursor or 0, fetched = meta.fetched or 0, purged = meta.purged or 0, items = {}, by_name = {}, list = {}, used = 0 };
+		box = { username = username, cursor = meta.cursor or 0, fetched = meta.fetched or 0, purged = meta.purged or 0, items = {}, by_name = {}, list = {}, used = 0, epochs = {}, keys = read(topic_key_store, username) or {}, last_key = 0, key_count = 0 };
+		for _, key in pairs(box.keys) do box.last_key, box.key_count = math.max(box.last_key, key.n), box.key_count + 1; end
 		for key, item in pairs(read(index_store, username) or {}) do
 			local cursor = tonumber(key);
 			box.items[cursor] = item;
@@ -263,6 +207,7 @@ local function get_box(username)
 			local name = name_of_item(item);
 			if name then box.by_name[name] = cursor; end
 			if item.backup then box.used = box.used + item.size; end
+			if item.key then box.epochs[item.key] = (box.epochs[item.key] or 0) + 1; end
 		end
 		table.sort(box.list);
 		boxes[username] = box;
@@ -287,6 +232,7 @@ local function unlist(box, cursor)
 	local name = name_of_item(item);
 	if name then box.by_name[name] = nil; end
 	if item.backup then box.used = box.used - item.size; end
+	if item.key then box.epochs[item.key] = box.epochs[item.key] > 1 and box.epochs[item.key] - 1 or nil; end
 	for i, c in ipairs(box.list) do
 		if c == cursor then table.remove(box.list, i); break; end
 	end
@@ -300,6 +246,7 @@ local function add(box, item)
 	box.cursor = cursor;
 	save_item(box, cursor);
 	save_meta(box);
+	if item.key then box.epochs[item.key] = (box.epochs[item.key] or 0) + 1; end
 	if old then unlist(box, old); end
 	box.list[#box.list+1] = cursor;
 	if name then box.by_name[name] = cursor; end
@@ -327,6 +274,90 @@ function note_private(username)
 	local box = get_box(username);
 	add(box, { kind = "private" });
 	announce(username, box, true);
+end
+
+-- Stored topic keys (section 6.4) ------------------------------------------------------------
+
+local function drop_key(box, name)
+	if not box.keys[name] then return; end
+	topic_key_map:set(box.username, name, nil);
+	box.keys[name], box.key_count = nil, box.key_count - 1;
+end
+
+-- Everything that only the lost mail key could open
+function forget_all_keys(username)
+	local box = get_box(username);
+	must("the topic keys of "..username, topic_key_store:set(username, nil));
+	box.keys, box.key_count = {}, 0;
+	must("the private data of "..username, private_store:set(username, nil));
+	if box.by_name.private then unlist(box, box.by_name.private); end
+end
+
+-- Reads a <topic-key/>. 'topic', 'side' and 'mail_key' are used where it doesn't have them itself.
+local function parse_topic_key(el, topic, side, mail_key)
+	local gid, epoch, key = mail.canonical(el.attr["group-id"]), tonumber(el.attr.epoch), mail.decode(el:get_text());
+	topic, side, mail_key = el.attr.topic or topic, el.attr.side or side, el.attr["mail-key"] or mail_key;
+	if not topic or not mail.is_account(topic) or side and not mail.is_side(side) or not gid or #gid > 344 or not epoch or epoch % 1 ~= 0
+	or epoch < 0 or not key or #key ~= 40 or not mail.is_id(mail_key) then
+		error(bad("Invalid <topic-key/>"));
+	end
+	return key_name(gid, epoch), { topic = topic, side = side, id = mail_key, key = base64.encode(key) }, mail.bool(el.attr.replace);
+end
+
+local function set_topic_key(box, name, key, replace)
+	local known = box.keys[name];
+	-- All devices derive the same key
+	if known and known.id == key.id and not replace then return; end
+	if not known and box.key_count >= max_topic_keys then error(mkerr("wait", "resource-constraint", nil, "Too many topic keys")); end
+	key.n, key.time = box.last_key + 1, now();
+	must("a topic key of "..box.username, topic_key_map:set(box.username, name, key));
+	box.last_key = key.n;
+	if not known then box.key_count = box.key_count + 1; end
+	box.keys[name] = key;
+end
+
+local function check_mail_key(username, id)
+	local data = read(key_store, username);
+	if not data or data.id ~= id then error(mkerr("cancel", "conflict", nil, "This is not the current mail key")); end
+end
+
+local function set_topic_keys(el, username)
+	local list = {};
+	for i, key_el in ipairs(each(el, "topic-key")) do
+		local name, key, replace = parse_topic_key(key_el, nil, el.attr.side, el.attr["mail-key"]);
+		check_mail_key(username, key.id);
+		list[i] = { name, key, replace };
+	end
+	if not list[1] or #list > 1000 then error(bad("Between 1 and 1000 keys")); end
+	local box = get_box(username);
+	for _, item in ipairs(list) do set_topic_key(box, item[1], item[2], item[3]); end
+	return true;
+end
+
+local function topic_key_element(name, key)
+	local gid, epoch = name:match("^(%S+) (%d+)$");
+	return st.stanza("topic-key", { ["group-id"] = gid, epoch = epoch, ["mail-key"] = key.id }):text(key.key);
+end
+
+local function get_topic_keys(el, username)
+	local box = get_box(username);
+	local after = tonumber(el.attr.after) or 0;
+	local max = math.min(tonumber(el.attr.max) or max_page_keys, max_page_keys);
+	local list = {};
+	for name, key in pairs(box.keys) do
+		if key.n > after then list[#list+1] = name; end
+	end
+	table.sort(list, function (a, b) return box.keys[a].n < box.keys[b].n; end);
+	local reply, cursor = elem("topic-keys"), after;
+	for i = 1, math.min(#list, max) do
+		local key = box.keys[list[i]];
+		local key_el = topic_key_element(list[i], key);
+		key_el.attr.topic, key_el.attr.side, cursor = key.topic, key.side, key.n;
+		reply:add_child(key_el);
+	end
+	reply.attr.cursor = int(cursor);
+	if #list <= max then reply.attr.complete = "true"; end
+	return reply;
 end
 
 local function get_settings(username, topic) return settings_map:get(username, topic) or {}; end
@@ -358,7 +389,7 @@ local function store_entry(username, topic, entry, held, backup)
 	local record, me = entry.record, username.."@"..host;
 	local key = item_key(username, topic, entry.id);
 	must("an entry for "..username, item_store:set(key, {
-		record = base64.encode(entry.raw), signature = entry.signature, keys = entry.keys, data = held.data, files = held.files;
+		record = entry.raw, data = held.data, files = held.files, group = held.group;
 	}));
 	mail.keep(held, key);
 	local first = not record.previous or record.number == 1 and (mail.change_of(record, "start") ~= nil);
@@ -367,12 +398,13 @@ local function store_entry(username, topic, entry, held, backup)
 	end
 	add(get_box(username), {
 		kind = "entry", topic = topic, id = entry.id, side = record.side, time = now(), size = size_of(entry), prev = record.previous;
+		key = record.data and record.group and record.epoch and key_name(record.group, record.epoch) or nil;
 		first = first or nil, missing = record.data and not held.data or nil, backup = backup or nil;
 	});
 end
 
--- Drops an entry for good
-local function drop(box, cursor)
+-- Drops an entry for good. The key of its epoch goes with the last one, unless the entry is only replaced.
+local function drop(box, cursor, replaced)
 	local item = box.items[cursor];
 	unlist(box, cursor);
 	if item.kind == "entry" then
@@ -380,36 +412,16 @@ local function drop(box, cursor)
 		local stored = item_store:get(key);
 		if stored then mail.release_all(stored, key); end
 		item_store:set(key, nil);
+		if item.key and not box.epochs[item.key] and not replaced then drop_key(box, item.key); end
 	end
 end
 
--- If the account has this entry already: adds new key packets, and lets the clients know.
--- Returns whether that was all there is to do. That of the author stays, except if a client of
--- the user has sent another ('own_copy').
-local function has_entry(username, topic, entry, own_copy)
+-- Whether the account has this entry already, with everything that this copy of it has
+local function has_entry(username, topic, entry)
 	local box = get_box(username);
-	local cursor = box.by_name[name_of(topic, entry.id)];
-	local item = cursor and box.items[cursor];
+	local item = box.items[box.by_name[name_of(topic, entry.id)]];
 	if not item or item.missing and entry.data then return false; end
-	local key = item_key(username, topic, entry.id);
-	local stored = item_store:get(key);
-	if not stored then return false; end
-	local changed = false;
-	for from, packet in pairs(entry.keys or {}) do
-		local known = stored.keys and stored.keys[from];
-		if known ~= packet and (from ~= "" or not known or own_copy) then
-			stored.keys, changed = mail.with_key(stored.keys, from, packet), true;
-		end
-	end
-	if changed then
-		must("an entry for "..username, item_store:set(key, stored));
-		local new = {};
-		for k, v in pairs(item) do new[k] = v; end
-		new.time = now();
-		add(box, new);
-		announce(username, box);
-	end
-	return true;
+	return item_store:get(item_key(username, topic, entry.id)) ~= nil;
 end
 
 local function get_mailbox(el, username)
@@ -441,8 +453,10 @@ local function get_mailbox(el, username)
 				if stored then
 					bytes = bytes + mail.weight(stored);
 					if count > 0 and bytes > max_page_bytes then complete = false; break; end
-					el_item = mail.entry_element(stored, key, stored.keys);
+					el_item = mail.entry_element(stored, key);
 					el_item.attr.topic = item.topic;
+					local topic_key = item.key and box.keys[item.key];
+					if topic_key then el_item:add_child(topic_key_element(item.key, topic_key)); end
 				end
 			elseif item.kind == "topic" then
 				el_item = topic_element(username, item.topic);
@@ -479,10 +493,10 @@ local function backup_full(needed, used)
 	return mkerr("cancel", "resource-constraint", elem("backup-full", { needed = int(needed), limit = int(backup_limit), used = int(used) }));
 end
 
--- The entries that the user's copy of a topic refers to, but lacks
+-- The entries that the user's copy of a topic refers to, but lacks, and the topic keys that its letters need
 local function missing_entries(box, topic)
 	local el = elem("kept", { ["backup-limit"] = int(backup_limit), ["backup-used"] = int(box.used) });
-	local listed = {};
+	local listed, keys = {}, {};
 	local function list(id)
 		if not listed[id] then el:tag("missing", { entry = id }):up(); end
 		listed[id] = true;
@@ -492,7 +506,15 @@ local function missing_entries(box, topic)
 		if item.kind == "entry" and item.topic == topic then
 			if item.missing then list(item.id); end
 			if item.prev and not item.first and not box.by_name[name_of(topic, item.prev)] then list(item.prev); end
+			if item.key and not item.missing and not box.keys[item.key] and not listed[item.key] then
+				listed[item.key] = true;
+				keys[#keys+1] = item;
+			end
 		end
+	end
+	for _, item in ipairs(keys) do
+		local gid, epoch = item.key:match("^(%S+) (%d+)$");
+		el:tag("missing-key", { ["group-id"] = gid, epoch = epoch, side = item.side }):up();
 	end
 	return el;
 end
@@ -546,7 +568,14 @@ local function set_store(el, username)
 	local entries, more = {}, 0;
 	for i, entry_el in ipairs(each(el, "entry")) do
 		local entry = mail.parse_entry(entry_el);
-		if not mail.is_complete(entry) then error(bad("The letter or a file is missing")); end
+		if not mail.is_complete(entry) or entry.record.topic ~= topic then error(bad("The letter or a file is missing, or it is of another topic")); end
+		entry.group = {}; -- nobody needs these any more
+		if entry.topic_key then
+			local name, key, replace = parse_topic_key(entry.topic_key, topic, entry.record.side);
+			if not entry.record.epoch or name ~= key_name(entry.record.group, entry.record.epoch) then error(bad("The topic key is of another epoch")); end
+			check_mail_key(username, key.id);
+			entry.store_key = function () set_topic_key(get_box(username), name, key, replace); end;
+		end
 		entries[i] = entry;
 		local box = get_box(username);
 		local item = box.items[box.by_name[name_of(topic, entry.id)]];
@@ -561,7 +590,7 @@ local function set_store(el, username)
 	for _, entry in ipairs(entries) do
 		work = work:next(function ()
 			local function known()
-				if not has_entry(username, topic, entry, true) then return false; end
+				if not has_entry(username, topic, entry) then return false; end
 				local box = get_box(username);
 				local cursor = box.by_name[name_of(topic, entry.id)];
 				local item = box.items[cursor];
@@ -572,6 +601,7 @@ local function set_store(el, username)
 				end
 				return true;
 			end
+			if entry.store_key then entry.store_key(); end
 			if known() then return; end
 			return mail.collect(entry.data, entry.files, max_letter, max_file):next(function (held)
 				local ok, done = pcall(function ()
@@ -652,6 +682,7 @@ local function set_leave(el, username)
 	end
 	left.block = block or left.block;
 	set_left(username, topic, left);
+	member_map:set(username, topic, nil);
 	send_leave(username, topic);
 	return true;
 end
@@ -666,28 +697,56 @@ local function has_blocked(username, jid)
 	return list ~= nil and (list[jid] or list[domain]) and true or false;
 end
 
-local stranger_throttles = cache.new(1000);
-local function check_stranger(username, author)
-	local roster = rostermanager.load_roster(username, host);
-	if author == username.."@"..host or roster and roster[author] then return; end
-	local t = stranger_throttles:get(username);
+local throttles = cache.new(20000);
+local function within_limit(name, rate, period)
+	local t = throttles:get(name);
 	if not t then
-		t = throttle.create(stranger_topics_per_day, 86400);
-		stranger_throttles:set(username, t);
+		t = throttle.create(rate, period);
+		throttles:set(name, t);
 	end
-	if not t:poll(1) then
-		module:log("info", "Refused a topic from %s for %s: too many from strangers", author, username);
-		error(refused());
+	return t:poll(1);
+end
+
+-- Invitations and topics that arrive are counted separately, as one normally leads to the other
+local function is_too_much(username, author, kind)
+	local roster = rostermanager.load_roster(username, host);
+	if author == username.."@"..host or roster and roster[author] or within_limit(kind.." "..username, stranger_topics_per_day, 86400) then return false; end
+	module:log("info", "Refused a topic from %s for %s: too many from strangers", author, username);
+	return true;
+end
+
+-- A topic asks for KeyPackages of a user whom somebody adds, or of new devices of a member (section 8.3.2)
+local invited = cache.new(20000);
+local function invitation(el, stanza)
+	local username, topic, author = jid_split(stanza.attr.to), stanza.attr.from, el.attr.author;
+	local claim = el:get_child("claim", xmlns_mls);
+	if not mail.is_account(topic) or not claim or author and not mail.is_account(author) then error(bad("Invalid <invitation/>")); end
+	local left = left_map:get(username, topic);
+	if not read(key_store, username) or left and (left.block or not author) then error(unknown()); end
+	if author then
+		if has_blocked(username, author) then error(unknown()); end
+		local name = username.." "..topic.." "..author;
+		if not invited:get(name) then
+			if is_too_much(username, author, "invitation") then error(unknown()); end
+			invited:set(name, true);
+		end
+		if author ~= username.."@"..host and not within_limit("author "..username.." "..author, invitations_per_hour, 3600) then
+			error(mkerr("wait", "resource-constraint"));
+		end
+	elseif not member_map:get(username, topic) then
+		error(unknown());
 	end
+	if not within_limit("topic "..username.." "..topic, invitations_per_hour, 3600) then error(mkerr("wait", "resource-constraint")); end
+	local _, service = jid_split(topic);
+	return module:fire_event("mls-claim-packages", { username = username, service = service, claim = claim }) or error("mod_mls doesn't answer");
 end
 
 -- Fails if the user doesn't want this. Returns what has to be done once the entry is stored.
 local function check_delivery(username, topic, record)
 	local me = username.."@"..host;
-	local start, continues = mail.change_of(record, "start"), record.continues;
+	local start = mail.change_of(record, "start");
 	local added, departure = mail.change_of(record, "add", me), mail.change_of(record, "left", me);
 	local left = left_map:get(username, topic);
-	if start and continues and left_map:get(username, continues) then error(refused()); end
 	if left then
 		if departure and not left.told then
 			-- The last entry, by which the user's other devices learn of the departure
@@ -700,8 +759,21 @@ local function check_delivery(username, topic, record)
 		end
 		return function () set_left(username, topic, nil); end;
 	end
-	if start and not record.side and record.author and has_blocked(username, record.author) then error(refused()); end
+	-- For somebody who was added later, the beginning is one of the earlier letters
+	if start and not record.side and record.author and mail.has_member(record, me) and has_blocked(username, record.author) then error(refused()); end
 	return function () end;
+end
+
+-- Remembers the topics that a user is a member of, as mail is deleted much earlier
+local function note_member(username, topic, record)
+	if record.side then return; end
+	local me = username.."@"..host;
+	local since = member_map:get(username, topic);
+	if mail.has_member(record, me) then
+		if not since or since < record.received and mail.change_of(record, "add", me) then member_map:set(username, topic, record.received); end
+	elseif since and since <= record.received and (mail.change_of(record, "remove", me) or mail.change_of(record, "left", me)) then
+		member_map:set(username, topic, nil);
+	end
 end
 
 local arriving = {}; -- entries whose files are being fetched
@@ -714,16 +786,18 @@ local function deliver(el, stanza)
 	for _, entry_el in ipairs(each(el, "entry")) do
 		local entry = mail.parse_entry(entry_el);
 		local record = entry.record;
-		if not entry.signature and record.topic == topic then error(bad("The signature is missing")); end
+		if record.topic ~= topic then error(bad("The record is of another topic")); end
 		work = work:next(function ()
 			check_delivery(username, topic, record);
 			if has_entry(username, topic, entry) then return; end
-			if record.author and not record.side and (mail.change_of(record, "start") or mail.change_of(record, "add", username.."@"..host)) then
-				check_stranger(username, record.author);
+			local me = username.."@"..host;
+			if record.author and not record.side and mail.has_member(record, me) and (mail.change_of(record, "start") or mail.change_of(record, "add", me))
+			and is_too_much(username, record.author, "topic") then
+				error(refused());
 			end
 			local name = username.." "..topic.." "..entry.id;
 			if arriving[name] then return arriving[name]; end
-			local arrival = mail.collect(entry.data, entry.files, max_letter, max_file):next(function (held)
+			local arrival = mail.collect(entry.data, entry.files, max_letter, max_file, entry.group):next(function (held)
 				local ok, after = pcall(check_delivery, username, topic, record);
 				if not ok then
 					mail.drop(held);
@@ -732,13 +806,7 @@ local function deliver(el, stanza)
 				local settings, box, backup = get_settings(username, topic), get_box(username), false;
 				-- A copy without a letter that is replaced now
 				local old = box.by_name[name_of(topic, entry.id)];
-				if old then
-					local stored = item_store:get(item_key(username, topic, entry.id));
-					for from, packet in pairs(stored and stored.keys or {}) do
-						if not (entry.keys and entry.keys[from]) then entry.keys = mail.with_key(entry.keys, from, packet); end
-					end
-					drop(box, old);
-				end
+				if old then drop(box, old, true); end
 				if settings.keep == "yes" or settings.keep == "partial" then
 					backup = box.used + size_of(entry) <= backup_limit;
 					if not backup and settings.keep == "yes" then
@@ -747,11 +815,12 @@ local function deliver(el, stanza)
 					end
 				end
 				store_entry(username, topic, entry, held, backup);
-				if entry.data and record.author and record.author ~= username.."@"..host and mail.is_account(record.author) then
+				if entry.data and record.author and record.author ~= me and mail.is_account(record.author) then
 					author_map:set(username, record.author, true);
 				end
+				note_member(username, topic, record);
 				after();
-				announce(username, box, settings.muted or record.author == username.."@"..host);
+				announce(username, box, settings.muted or record.author == me);
 			end);
 			arriving[name] = arrival;
 			local function clear() arriving[name] = nil; end
@@ -876,63 +945,31 @@ for _, kind in ipairs { "iq", "message", "presence" } do
 	end
 end
 
--- Key directory, asked on behalf of the user (Mail History, section 6) ------------------------------------------------
-
-local lookups = cache.new(500);
-local lookup_throttles = cache.new(1000);
-
-local function get_service_keys(el, username)
-	local service, directory = el.attr.service, el.attr.directory;
-	local function is_domain(jid)
-		local node, domain, resource = jid_split(jid);
-		return domain and not node and not resource and jid_prep(jid) == jid;
-	end
-	if not is_domain(service) or not is_domain(directory) then error(bad("Invalid 'service' or 'directory'")); end
-	local known = lookups:get(service.." "..directory);
-	if known and now() - known.time < 86400 then return st.clone(known.reply); end
-	local t = lookup_throttles:get(username);
-	if not t then
-		t = throttle.create(lookups_per_hour, 3600);
-		lookup_throttles:set(username, t);
-	end
-	if not t:poll(1) then error(mkerr("wait", "resource-constraint", nil, "Too many requests, try again later")); end
-	return mail.send_iq("get", host, directory, mail.history_el("service-keys", { service = service })):next(function (event)
-		local reply = event.stanza:get_child("service-keys", mail.xmlns_history);
-		if not reply or reply.attr.service ~= service then error(mkerr("cancel", "undefined-condition", nil, "The directory sent an invalid reply")); end
-		lookups:set(service.." "..directory, { time = now(), reply = st.clone(reply) });
-		return reply;
-	end);
-end
-
 -- Requests ------------------------------------------------------------------------------------------------------
 
 local own = {
-	["get:keys"] = get_keys, ["set:keys"] = set_keys;
-	["get:certificate"] = get_certificate, ["get:key-link"] = get_link;
+	["get:mail-key"] = get_mail_key, ["set:mail-key"] = set_mail_key;
+	["get:topic-keys"] = get_topic_keys, ["set:topic-keys"] = set_topic_keys;
 	["get:private"] = get_private, ["set:private"] = set_private;
 	["get:mailbox"] = get_mailbox, ["get:storage"] = get_storage;
 	["set:topic"] = set_topic, ["set:store"] = set_store, ["set:leave"] = set_leave;
 	["get:correspondents"] = get_correspondents, ["set:correspondents"] = set_correspondents;
 };
-local function hook_own(name, xmlns, f)
+for name, f in pairs(own) do
 	local iq_type, el_name = name:match("^(%a+):(.+)$");
-	module:hook("iq-"..iq_type.."/self/"..xmlns..":"..el_name, mail.handler(function (el, _, origin)
+	module:hook("iq-"..iq_type.."/self/"..xmlns_mail..":"..el_name, mail.handler(function (el, _, origin)
 		origin.uses_mail = true;
 		return f(el, origin.username, origin);
 	end));
 end
-for name, f in pairs(own) do hook_own(name, xmlns_mail, f); end
-hook_own("get:service-keys", mail.xmlns_history, get_service_keys);
-module:add_feature(mail.xmlns_history.."#directory");
 
 module:hook("iq/bare", function (event)
 	local stanza = event.stanza;
 	local el = stanza.tags[1];
 	if (stanza.attr.type ~= "get" and stanza.attr.type ~= "set") or not el or el.attr.xmlns ~= xmlns_mail then return; end
 	local name = stanza.attr.type..":"..el.name;
-	local username = jid_split(stanza.attr.to);
-	if name == "get:certificate" or name == "get:key-link" then
-		return mail.handler(function () return own[name](el, username); end)(event);
+	if name == "set:invitation" then
+		return mail.handler(invitation)(event);
 	elseif name == "set:deliver" then
 		return mail.handler(deliver)(event);
 	elseif name == "set:access-lost" then
@@ -963,6 +1000,14 @@ module:daily("Delete old mail", function ()
 			for _, cursor in ipairs(old) do drop(box, cursor); end
 			module:log("debug", "Deleted %d old entries of %s", #old, username);
 		end
+	end
+	-- Keys of letters that have never arrived
+	for _, username in ipairs(users_of(topic_key_store)) do
+		local box, old = get_box(username), {};
+		for name, key in pairs(box.keys) do
+			if not box.epochs[name] and now() - key.time > math.max(retention_days, delivery_days) * 86400 then old[#old+1] = name; end
+		end
+		for _, name in ipairs(old) do drop_key(box, name); end
 	end
 end);
 

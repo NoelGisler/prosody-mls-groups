@@ -23,7 +23,7 @@ local native, mkerr, send_error = ds.native, ds.error, ds.send_error;
 local xmlns_mls = ds.xmlns;
 
 module:depends("mam");
-ds.serve_blobs();
+ds.serve_blobs("/mls");
 
 local dormant_after = module:get_option_number("mls_dormant_days", 60) * 86400;
 local pending_lifetime = 86400;
@@ -468,26 +468,12 @@ local function may_claim(username, from, with)
 	return wanted:get(username.." "..from) or peer_in_roster(username, from) or allow_strangers;
 end
 
-local function handle_claim(username, stanza)
-	local from = stanza.attr.from;
-	local claim = stanza.tags[1];
+-- Hands out KeyPackages. 'service' is told about changed devices from now on.
+local function claim_packages(username, service, claim)
 	local reply = st.stanza("claimed", { xmlns = xmlns_mls });
-	local allowed = may_claim(username, from, claim.attr.with);
-	-- Only a space from the user's list gets the higher limit
-	local by_space = allowed and not claim.attr.with;
-	local key = username.." "..from..(by_space and " space" or "");
-	local limit = claim_throttles:get(key);
-	if not limit then
-		limit = throttle.create(by_space and space_claims_per_hour or claims_per_hour, 3600);
-		claim_throttles:set(key, limit);
-	end
-	if not limit:poll(1) or not allowed then
-		module:log("info", "Refused claim for %s by %s", username, from);
-		return reply;
-	end
 	local account = load_account(username);
-	if not account.services[from] then
-		account.services[from] = true;
+	if not account.services[service] then
+		account.services[service] = true;
 		save_account(username, account);
 	end
 	local only;
@@ -519,6 +505,30 @@ local function handle_claim(username, stanza)
 		end
 	end
 	return reply;
+end
+
+-- mod_mail_accounts decides by itself who may add its users to a topic
+module:hook("mls-claim-packages", function (event)
+	return claim_packages(event.username, event.service, event.claim);
+end);
+
+local function handle_claim(username, stanza)
+	local from = stanza.attr.from;
+	local claim = stanza.tags[1];
+	local allowed = may_claim(username, from, claim.attr.with);
+	-- Only a space from the user's list gets the higher limit
+	local by_space = allowed and not claim.attr.with;
+	local key = username.." "..from..(by_space and " space" or "");
+	local limit = claim_throttles:get(key);
+	if not limit then
+		limit = throttle.create(by_space and space_claims_per_hour or claims_per_hour, 3600);
+		claim_throttles:set(key, limit);
+	end
+	if not limit:poll(1) or not allowed then
+		module:log("info", "Refused claim for %s by %s", username, from);
+		return st.stanza("claimed", { xmlns = xmlns_mls });
+	end
+	return claim_packages(username, from, claim);
 end
 
 -- Delivery Service for one-on-one chats -----------------------------------------------

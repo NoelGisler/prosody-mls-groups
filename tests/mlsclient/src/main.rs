@@ -112,6 +112,8 @@ impl App {
                 d.groups.insert(conv, g);
                 Ok(json!({ "handshake": out(&cm), "group_info": gi.map(|g| out(&g)) }))
             }
+            // with the signature key of the device, as for letters
+            "sign" => Ok(json!({ "signature": B64.encode(d.s.sign(&b("data")?).map_err(e)?) })),
             "forget" => { d.groups.remove(&conv).map(|mut g| g.delete(d.p.storage())); Ok(json!({})) }
             "epoch" => {
                 let g = d.groups.get(&conv);
@@ -138,10 +140,16 @@ impl App {
                         let bun = bl.force_self_update(true).load_psks(d.p.storage()).map_err(e)?.create_group_info(true).use_ratchet_tree_extension(false)
                             .build(d.p.rand(), d.p.crypto(), &d.s, |_| true).map_err(e)?.stage_commit(&d.p).map_err(e)?;
                         let (cm, w, gi) = bun.into_messages();
-                        Ok(json!({ "handshake": out(&cm), "welcome": w.map(|w| out(&w)), "group_info": gi.map(|g| out(&g)) }))
+                        // the exporter of the epoch that begins if the commit is accepted
+                        let secret = match q["label"].as_str() {
+                            Some(l) => Some(B64.encode(g.pending_commit().ok_or("no pending commit")?.export_secret(d.p.crypto(), l, &[], 32).map_err(e)?)),
+                            None => None,
+                        };
+                        Ok(json!({ "handshake": out(&cm), "welcome": w.map(|w| out(&w)), "group_info": gi.map(|g| out(&g)), "secret": secret }))
                     }
                     "merge" => { g.merge_pending_commit(&d.p).map_err(e)?; Ok(json!({ "epoch": g.epoch().as_u64() })) }
                     "clear" => { g.clear_pending_commit(d.p.storage()).map_err(e)?; Ok(json!({})) }
+                    "abandon" => { g.clear_pending_commit(d.p.storage()).map_err(e)?; g.clear_pending_proposals(d.p.storage()).map_err(e)?; Ok(json!({})) }
                     "process" => {
                         let pm = g.process_message(&d.p, msg(b("handshake")?)?.try_into_protocol_message().map_err(e)?).map_err(e)?;
                         if let ProcessedMessageContent::StagedCommitMessage(c) = pm.into_content() { g.merge_staged_commit(&d.p, *c).map_err(e)?; } else { return Err("not a commit".into()) }

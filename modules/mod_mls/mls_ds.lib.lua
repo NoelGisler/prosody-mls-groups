@@ -1,5 +1,6 @@
 -- The Delivery Service of "MLS End-to-End Encryption", section 9.
--- Used by mod_mls for one-on-one chats and by mod_group_service for spaces and private channels.
+-- Used by mod_mls for one-on-one chats, by mod_group_service for spaces and private channels,
+-- and by mod_mail_service for topics, which replaces some of the methods.
 -- luacheck: globals module prosody
 
 local st = require "util.stanza";
@@ -23,7 +24,7 @@ local external_commits_per_hour = module:get_option_number("mls_external_commits
 local commit_retention = module:get_option_number("mls_commit_retention_days", 90) * 86400;
 local iq_timeout = module:get_option_number("mls_iq_timeout", 30);
 
-local lib = { xmlns = xmlns_mls };
+local lib = { xmlns = xmlns_mls, suite = suite };
 
 -- The native library -------------------------------------------------------
 
@@ -97,10 +98,8 @@ local blobs = module:open_store("mls_blobs");
 local blob_lifetime = module:get_option_number("mls_blob_lifetime_days", 30) * 86400;
 local base_url;
 
-function lib.serve_blobs()
-	-- A user host and a component can share one HTTP host, as in Prosody's Docker image,
-	-- so they need different paths
-	local path = module:get_host_type() == "component" and "/mls-groups" or "/mls";
+-- A user host and components can share one HTTP host, as in Prosody's Docker image, so they need different paths
+function lib.serve_blobs(path)
 	module:depends("http");
 	module:provides("http", {
 		name = "mls";
@@ -203,6 +202,7 @@ local conv_mt = { __index = conv };
 --   accounts()   array of the bare JIDs that belong to the conversation
 --   emit(build, accounts, kind, actor)  sends one message with the elements
 --                that build(with) returns; accounts is nil for everybody
+--   external_only  optional: other commits than external ones are not accepted as requests
 function lib.new(opts)
 	local self = setmetatable(opts, conv_mt);
 	self.data = self.data or {};
@@ -279,6 +279,24 @@ function conv:query_devices(account)
 end
 
 local function kp_key(account, device) return account.." "..device; end
+lib.kp_key = kp_key;
+
+-- The usable KeyPackages in the reply to a claim, by device
+function lib.read_claimed(claimed, account, identity)
+	local list = {};
+	for device in claimed:childtags("device") do
+		local data = device:get_child_text("key-package");
+		local kp, err;
+		if data then kp, err = native.key_package(base64.decode(data) or ""); end
+		if kp and kp.account == account and kp.device == device.attr.id and kp.suite == suite
+		and base64.encode(kp.identity_key) == identity then
+			list[kp.device] = { data = data, identity = identity, key = base64.encode(kp.signature_key), not_after = kp.not_after, ref = base64.encode(kp.ref) };
+		elseif data then
+			module:log("warn", "Unusable KeyPackage for %s/%s: %s", account, device.attr.id, err or "wrong device");
+		end
+	end
+	return list;
+end
 
 -- Updates what is known about an account and claims the KeyPackages for
 -- devices that have to be added. Never rejects.
@@ -312,19 +330,7 @@ function conv:refresh(account)
 			d.claimed[account] = true;
 			local claimed = reply:get_child("claimed", xmlns_mls);
 			if not claimed then return; end
-			for device in claimed:childtags("device") do
-				local data = device:get_child_text("key-package");
-				local kp, err;
-				if data then kp, err = native.key_package(base64.decode(data) or ""); end
-				if kp and kp.account == account and kp.device == device.attr.id and kp.suite == suite
-				and base64.encode(kp.identity_key) == known.identity then
-					d.kps[kp_key(account, kp.device)] = {
-						data = data, identity = known.identity, not_after = kp.not_after, ref = base64.encode(kp.ref);
-					};
-				elseif data then
-					module:log("warn", "Unusable KeyPackage for %s/%s: %s", account, device.attr.id, err or "wrong device");
-				end
-			end
+			for device, kp in pairs(lib.read_claimed(claimed, account, known.identity)) do d.kps[kp_key(account, device)] = kp; end
 		end);
 	end):next(nil, function (e)
 		module:log("info", "Could not refresh the devices of %s for %s: %s", account, self.key, type(e) == "table" and e.condition or e);
@@ -560,6 +566,7 @@ function conv:commit(from, request, accepted)
 					return promise.reject(mkerr("auth", "forbidden", "inactive-device"));
 				end
 			end
+			if self.external_only then return promise.reject(mkerr("cancel", "not-allowed", nil, nil, "Commits belong to a letter here")); end
 			return;
 		end
 		local key = kp_key(from, committer.device);
@@ -597,26 +604,38 @@ function conv:commit(from, request, accepted)
 	end);
 end
 
+-- Keeps a commit for those who lack it
+function conv:log_commit(ended, proposals, handshake)
+	local with = ("%d"):format(ended);
+	local entry = st.stanza("commit", { epoch = with });
+	for _, p in ipairs(proposals) do entry:text_tag("proposal", p); end
+	entry:text_tag("handshake", handshake);
+	-- One that is there already was logged before a crash or an error that undid it
+	for _ in commit_log:find(self.key, { with = with, limit = 1 }) or function () end do
+		commit_log:delete(self.key, { with = with });
+		break;
+	end
+	local ok, err = commit_log:append(self.key, nil, entry, now(), with);
+	if not ok and err == "quota-limit" then
+		commit_log:delete(self.key, { truncate = 1000 });
+		ok, err = commit_log:append(self.key, nil, entry, now(), with);
+	end
+	if not ok then module:log("error", "Could not store commit of %s: %s", self.key, err); end
+end
+
 function conv:committed(result, handshake, group_info, welcome, accepted)
 	local d = self.data;
 	local group = self.handle;
 	local ended = d.epoch;
 
-	-- Keep the commit, with the proposals it refers to, or that an external commit has ended
-	local entry = st.stanza("commit", { epoch = ("%d"):format(ended) });
-	local covered = {};
+	-- With the proposals it refers to, or that an external commit has ended
+	local covered, proposals = {}, {};
 	for _, a in ipairs(result.added) do covered["a"..kp_key(a.account, a.device)] = true; end
 	for _, r in ipairs(result.removed) do covered["r"..kp_key(r.account, r.device)] = true; end
 	for _, p in ipairs(d.proposals) do
-		if result.external or covered[(p.leaf and "r" or "a")..kp_key(p.account, p.device)] then entry:text_tag("proposal", p.data); end
+		if result.external or covered[(p.leaf and "r" or "a")..kp_key(p.account, p.device)] then proposals[#proposals+1] = p.data; end
 	end
-	entry:text_tag("handshake", base64.encode(handshake));
-	local ok, err = commit_log:append(self.key, nil, entry, now(), ("%d"):format(ended));
-	if not ok and err == "quota-limit" then
-		commit_log:delete(self.key, { truncate = 1000 });
-		ok, err = commit_log:append(self.key, nil, entry, now(), ("%d"):format(ended));
-	end
-	if not ok then module:log("error", "Could not store commit of %s: %s", self.key, err); end
+	self:log_commit(ended, proposals, base64.encode(handshake));
 
 	d.epoch, d.epoch_started = group:epoch(), now();
 	d.previous_ok = #result.removed == 0;

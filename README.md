@@ -14,7 +14,7 @@ A space has members, roles and rules, and one or more channels. Open channels ar
 
 `mod_group_service` also uses a file from `mod_mls`, so keep both folders in the module path even on a server that only hosts groups.
 
-**Mail:** the branch `mail-topics` also contains three modules for the draft XEPs *Mail Topics* and *Mail History*. They are described in [MAIL.md](MAIL.md) and can be left out. **The way these drafts combine cryptography has not been reviewed by a cryptographer**, so don't use it for anything confidential yet.
+**Mail:** this branch also contains two modules for the draft XEP *Mail Topics*, which builds on MLS too. They are described in [MAIL.md](MAIL.md) and can be left out. **The way this draft uses cryptography has not been reviewed by a cryptographer**, so don't use it for anything confidential yet.
 
 Clients have to follow the same versions of these documents. This is a first version, tested only with a test client. Try it on a test server before a real one, and see "Not tested" and "Not implemented" below.
 

@@ -1,7 +1,0 @@
-{
-  "name": "mailclient",
-  "private": true,
-  "type": "module",
-  "description": "The OpenPGP half of the test client for Mail Topics",
-  "dependencies": { "openpgp": "6.3.3" }
-}

@@ -14,12 +14,14 @@ Groups 0.0.8 only clarifies 0.0.7. It settles what came up while writing the spa
 
 ## Mail
 
-The mail modules follow Mail Topics 0.0.10 and Mail History 0.0.2, which settle what came up while writing them. Not obvious from the code:
+The mail modules follow Mail Topics 0.0.11, which builds on MLS and settles what came up while writing them. Not obvious from the code:
 
-- Members, order, 'since' and owner of a continued topic come from the old record in `<continues/>`. The first new record has no 'previous'. (History 5.2)
-- A key packet that a member hands over is kept beside the others, with 'from', and never replaces one of the author or another member. (Topics 9.1, 9.7)
-- `<key-link/>` has a request of its own, because the result of an iq can have only one child. (Topics 6.7.3)
-- An error of the type 'modify' ends the delivery of an entry at once, any other that isn't named is retried. (Topics 9.1)
-- Without Mail History, only the address of a deleted topic is kept, so that nobody can start another one there. (Topics 8.7)
+- The devices of an account are known once for the whole mail service, not for each topic, as `<devices-changed/>` comes only once. (8.3.2)
+- Proposals for a letter are kept in memory. After a restart, or if there is no MLS group, the reply to a letter is `<proposals-pending/>`, and the client prepares it again. (8.4, 8.6)
+- A commit can use any proposals that devices of the same account were given for this epoch. What counts is the result: exactly the active devices of the members, as far as there are KeyPackages. (8.6)
+- If an account server couldn't be asked, the letter goes out all the same. After the first successful delivery, the next letter has to add the devices. (8.4)
+- 'author' in an invitation is absent once the topic has delivered an entry to the account. (8.3.2)
+- A `<position/>` with 'delivered' replaces the whole list of unreadable entries. (9.5)
 
-Open: a mail service can't check the signature of another one. If somebody objects to a continued history, a dishonest member can supply the named record with a wrong signature first. Clients then ignore the objection. (History 10.1)
+- The file of a `<commit-file/>` holds the whole `<commit/>` with the handshake message inside it, never the address of a second file. The own server copies it without reading it. (9.1)
+- Commits of devices that joined by themselves wait for the next entry with a letter, as only such a record names an MLS group. (9.1)

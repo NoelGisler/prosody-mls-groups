@@ -1,28 +1,30 @@
 # Mail Topics for Prosody
 
-Server side of two draft XEPs:
+Server side of the draft XEP *Mail Topics* (`urn:xmpp:mail-topics:1`, 0.0.11): formatted, end-to-end encrypted letters that belong to a topic. The letters are encrypted with MLS. The server signs the record of each letter with its time of receipt, so that members can later prove what was written. It can't read any of it.
 
-- *Mail Topics* (`urn:xmpp:mail-topics:0`, 0.0.10): formatted, end-to-end encrypted letters that belong to a topic. New members can get the earlier letters.
-- *Mail History* (`urn:xmpp:mail-history:0`, 0.0.2), optional: members can continue a topic with its history after its server has deleted it or is gone. `mail_service_history = false` switches it off. Mail works without it.
+> **Not reviewed by a cryptographer.** The algorithms come from MLS (RFC 9420) and other published standards, and established libraries carry them out. How the draft combines them has not been checked by an expert. Don't rely on it for anything confidential before that has happened.
 
-> **Not reviewed by a cryptographer.** The algorithms come from OpenPGP (RFC 9580) and are done by an established library. How the drafts combine them has not been checked by an expert. Don't rely on it for anything confidential before that has happened. The drafts list what has to be reviewed, in section 17.5 of Mail Topics and 10.3 of Mail History.
-
-This is a first version, tested only with a test client. The drafts may still change in a way that makes existing mail unusable.
+This is a first version, tested only with a test client. The draft may still change in a way that makes existing mail unusable.
 
 | Module | Where it is loaded | What it does |
 |---|---|---|
-| `mod_mail_accounts` | user host | keys and their backup, mailbox, topic settings, blocking, archive of whole topics, notice about lost access |
-| `mod_mail_service` | component | hosts topics: puts letters in order, signs the history, passes letters on. Mail History is in its file `mail_history.lib.lua`. |
-| `mod_mail_directory` | component, optional | part of Mail History: remembers which keys mail services have had |
-| `xmpp_mail.so` | loaded by the two components | lets Prosody call the OpenPGP library |
+| `mod_mail_accounts` | user host | mailbox, wrapped keys, topic settings, blocking, archive of whole topics, notice about lost access |
+| `mod_mail_service` | component | hosts topics: puts letters in order, signs the history, passes letters on, decides which devices are in the MLS groups (`mail_groups.lib.lua`) |
 
-`mod_mail_accounts` and `mod_mail_directory` use a file from `mod_mail_service`, so keep all three folders in the module path. Mail doesn't need the modules for chat, and chat doesn't need these.
+**Mail needs `mod_mls`** on every user host, as it uses the devices and KeyPackages that are set up for chat. `mod_mail_accounts` loads it by itself. The mail service uses `mls_ds.lib.lua` from `mod_mls` and the library `xmpp_mls.so`, so keep the folders `mod_mls`, `mod_mail_accounts` and `mod_mail_service` in the module path together. `mod_mls` is slightly newer here than on `main`, so take all modules and the library from the same branch.
+
+## Coming from the version with OpenPGP
+
+The branch `mail-topics` contains the version before MLS (`urn:xmpp:mail-topics:0`). The two are not compatible, and nothing is converted:
+
+- Clients need the new version too.
+- Old topics and letters are not shown any more. Their data stays in Prosody's storage, in the stores `mail_…`. This version uses `mail1_…`.
+- `xmpp_mail.so`, `mod_mail_directory` and *Mail History* are gone. Remove `mail_native_library`, `mail_service_history` and a component with `mail_directory` from your configuration. Mail History has to be adapted to the new records first.
 
 ## Run with Docker
 
-1. Mail is on the branch `mail-topics`. Download the [`Dockerfile` of this branch](https://raw.githubusercontent.com/NoelGisler/prosody-mls-groups/mail-topics/Dockerfile) and use it instead of yours. The one from `main` doesn't build `xmpp_mail.so`, and `mail_service` doesn't start without it.
-2. In this file, replace `#main` with `#mail-topics`.
-3. Extend the environment in your `compose.yaml`:
+1. Download the [`Dockerfile` of this branch](https://raw.githubusercontent.com/NoelGisler/prosody-mls-groups/mail-mls/Dockerfile). In it, replace `#main` with `#mail-mls`, as long as the branch is not merged.
+2. Extend the environment in your `compose.yaml`:
 
 ```yaml
       PROSODY_COMPONENTS: groups.example.org:group_service,mail.example.org:mail_service
@@ -30,26 +32,19 @@ This is a first version, tested only with a test client. The drafts may still ch
 ```
 
 - `mail.example.org` needs a DNS record and a certificate, like a MUC component. Other servers accept letters only from a service with a valid certificate.
-- With one virtual host, the image serves letters and files of both names at `https://example.org:5281/`. Behind a reverse proxy, put `http_external_url = "https://example.org/"` in a file in `/etc/prosody/conf.d/`, above any `VirtualHost` line, and forward `/mail` and `/mail-topics`.
-- If the log says that `xmpp_mail` was not found, the image was built with the wrong `Dockerfile`.
+- With one virtual host, the image serves letters and files of all names at `https://example.org:5281/`. Behind a reverse proxy, put `http_external_url = "https://example.org/"` in a file in `/etc/prosody/conf.d/`, above any `VirtualHost` line, and forward `/mail`, `/mail-topics` and `/mls-mail` in addition to `/mls` and `/mls-groups`.
 - `cloud_notify` is only needed for push notifications.
 
 ## Install without Docker
 
-Follow the steps in the [README](README.md#install-without-docker), copy the three `mod_mail_…` folders too, and build the second library:
-
-```sh
-cd native-mail
-cargo build --release --locked
-cp target/release/libxmpp_mail.so ../xmpp_mail.so
-```
+Follow the steps in the [README](README.md#install-without-docker), and copy the two `mod_mail_…` folders too.
 
 ```lua
 plugin_paths = { "/etc/prosody/modules" }
-mail_native_library = "/usr/local/lib/prosody/xmpp_mail.so"
+mls_native_library = "/usr/local/lib/prosody/xmpp_mls.so"
 
 VirtualHost "example.org"
-    modules_enabled = { "mail_accounts" }   -- in addition to your others
+    modules_enabled = { "mls", "mail_accounts" }   -- in addition to your others
     http_external_url = "https://example.org:5281/"
 
 Component "mail.example.org" "mail_service"
@@ -69,52 +64,52 @@ Prosody therefore has to reach these HTTPS addresses itself. So that nobody can 
 
 ## Back up
 
-- **The key of the mail service** is in the store `mail_service_keys`. Whoever has it can forge the history of topics. If it is lost, the service creates a new one, and clients will warn. Protect it like a TLS key.
+- **The signing key of the mail service** is in the store `mail1_signing_keys`. Whoever has it can forge records. If it is lost, the service creates a new one, clients will warn, and it can no longer tell others that the old records are genuine. Protect it like a TLS key.
 - **Letters and files** are in Prosody's data directory in the folder `mail_blobs` of each host, also with SQL storage. Back up both together.
+- The server's clock is the time stamp of the letters, so keep it synchronised.
 
 ## Options
 
 Defaults are in brackets.
 
-**All modules:** `mail_native_library` (otherwise `require "xmpp_mail"`), `mail_inline_limit` (65536 characters; larger letters go over HTTP), `mail_trusted_upload_hosts` (none), `mail_fetch_timeout` (120 s).
+**Both modules:** `mail_inline_limit` (65536 characters; larger letters go over HTTP), `mail_trusted_upload_hosts` (none), `mail_fetch_timeout` (120 s), and those of the [MLS library](README.md).
 
-**`mod_mail_service`:** `mail_service_history` (true; offer Mail History), `mail_service_restrict_creation` (`"local"`: users of this Prosody and of the domains above the service, and `admins`; `true`: only `admins`; `false`: anyone), `mail_service_retention_days` (180 after the last letter), `mail_service_delivery_days` (30), `mail_service_max_letter` (1 MiB), `mail_service_max_file` (25 MiB), `mail_service_max_files` (50 per letter), `mail_service_max_members` (200), `mail_service_letters_per_minute` (60), `mail_service_topics_per_hour` (200), `mail_service_deliver_timeout` (180 s), `mail_service_directories` (none; the key directories to register with, only with Mail History), `mail_service_cache_size` (500), `mail_service_startup_delay` (10 s).
+**`mod_mail_service`:** `mail_service_restrict_creation` (`"local"`: users of this Prosody and of the domains above the service, and `admins`; `true`: only `admins`; `false`: anyone), `mail_service_retention_days` (180 after the last letter), `mail_service_delivery_days` (30), `mail_service_max_letter` (1 MiB), `mail_service_max_file` (25 MiB), `mail_service_max_files` (50 per letter), `mail_service_max_members` (200), `mail_service_letters_per_minute` (60), `mail_service_topics_per_hour` (200), `mail_service_deliver_timeout` (180 s), `mail_service_prepare_timeout` (5 s; how long an author waits for the other servers), `mail_service_group_days` (90; a topic without letters for so long gets a new MLS group with the next one), `mail_service_ended_group_days` (7; the same for ended topics), `mail_service_signing_key_days` (0; after so many days there is a new signing key and the secret part of the old one is destroyed, 0 for never), `mail_service_preparations` (5000 topics whose preparation is kept in memory), `mail_service_cache_size` (500), `mail_service_startup_delay` (10 s).
 
-**`mod_mail_accounts`:** `mail_retention_days` (30), `mail_unfetched` (`"keep"`: mail that no device has fetched is not deleted; or `"delete"`), `mail_backup_limit` (500 MiB per account for topics that the user wants to keep), `mail_max_letter` (4 MiB), `mail_max_file` (100 MiB), `mail_max_private_size` (1 MiB), `mail_stranger_topics_per_day` (30), `mail_directory_lookups_per_hour` (60), `mail_cache_size` (200), `mail_startup_delay` (10 s).
-
-**`mod_mail_directory`:** `mail_directory_check_days` (7). To run one, add `Component "keys.example.org" "mail_directory"`. It writes the fingerprint of its certificate to the log.
+**`mod_mail_accounts`:** `mail_retention_days` (30), `mail_unfetched` (`"keep"`: mail that no device has fetched is not deleted; or `"delete"`), `mail_backup_limit` (500 MiB per account for topics that the user wants to keep), `mail_max_letter` (4 MiB), `mail_max_file` (100 MiB), `mail_max_private_size` (1 MiB), `mail_max_topic_keys` (100000 per account), `mail_stranger_topics_per_day` (30), `mail_invitations_per_hour` (60 by one author, and for one topic), `mail_cache_size` (200), `mail_startup_delay` (10 s).
 
 ## Cryptography
 
-Creating the service's key, signing and checking signatures is done by [rPGP](https://github.com/rpgp/rpgp) 0.23.1. Hashes come from Prosody, which uses OpenSSL. The server can't read letters: it never has a user's key other than as an encrypted backup.
+MLS is done by [OpenMLS](https://github.com/openmls/openmls) 0.10, and signing records by the Ed25519 library that OpenMLS uses. Other hashes come from Prosody, which uses OpenSSL. The server never has a key that opens a letter. It only stores keys that the clients have wrapped.
 
 These rules come from the drafts, so no library covers them. They are our own code and should be reviewed by a person:
 
-- `native-mail/src/lib.rs`: which kind of key and signature is created and accepted.
-- `mail_common.lib.lua`, `parse_record` and what follows: how a record is read, and the comparison of its hash.
-- `mod_mail_service.lua`: who may write, change members, see which letters, and hand over keys; and `mail_history.lib.lua`: how a deleted topic is brought back and checked.
-- `mod_mail_accounts.lua`: which mail servers may deliver, and which notices about lost access are forged.
+- `native/src/lib.rs`: the rules of the MLS draft on top of OpenMLS, and the proposals for a group that doesn't exist yet.
+- `mail_groups.lib.lua`: which devices belong in the group of a topic, and when a commit and its letter are accepted.
+- `mod_mail_service.lua`: `sign_record`, which puts together the JSON Web Signature; and who may write, change members, and see which letters.
+- `mail_common.lib.lua`, `parse_record` and what follows: how a record is read, and the comparison of its hash. The server doesn't check signatures of records; clients do.
+- `mod_mail_accounts.lua`: who gets KeyPackages, which mail servers may deliver, and which notices about lost access are forged.
 - `mail_common.lib.lua`, `download`: which addresses the server connects to.
 
 ## Tests
 
-Three federated Prosody servers, one of them without a valid certificate, and clients that use OpenPGP.js, a different library from the server's. The tests need Python 3, Node.js, `openssl`, and SQLite and `lua-unbound` for Prosody.
+Three federated Prosody servers, one of them without a valid certificate, and clients with OpenMLS and Python's `cryptography`. The clients check signatures, hashes and members as the draft demands. They also accept the complete example in section 15 of the draft, which was made with other software. The tests need Python 3 with `cryptography`, Rust, `openssl`, and SQLite and `lua-unbound` for Prosody.
 
 ```sh
+(cd native && cargo build --release && cp target/release/libxmpp_mls.so ../xmpp_mls.so)
+(cd tests/mlsclient && cargo build --release)
 cd tests/mail
-npm ci
-python3 mail_run.py --native ../../xmpp_mail.so
+python3 mail_run.py --native ../../xmpp_mls.so
 ```
 
 `--push` adds the scenario for push notifications, which needs Prosody 13. `--prosody 'command'`, `--storage internal` and names of scenarios work as in the other tests.
 
-Results on x86 with this version (25 scenarios, of which only `push` needs Prosody 13):
+Results on x86 with this version (27 scenarios, of which only `push` needs Prosody 13):
 
-- Prosody 0.12.4 with SQLite: the 24 without push
-- Prosody 0.12.4 with internal storage and nearly everything sent over HTTP (`mail_inline_limit = 200`): the 24 without push
-- Prosody 13 from the official image with SQLite, and with internal storage and nearly everything over HTTP: all 25
-
-One of the scenarios uses a mail service without Mail History. The image from the `Dockerfile` passed with the version before the draft was split, and the 29 chat and group scenarios without LiveKit passed on that version, too. Neither the libraries nor the chat modules have changed since.
+- Prosody 0.12.4 with SQLite: the 26 without push
+- Prosody 0.12.4 with internal storage and nearly everything sent over HTTP (`mail_inline_limit = 200`, `mls_inline_limit = 200`): the 26 without push
+- Prosody 13 from the official image with SQLite, and with internal storage and nearly everything over HTTP: all 27
+- The 29 chat and group scenarios without LiveKit on Prosody 0.12.4 and 13, as `mod_mls` has changed a little
 
 The test client was written together with the modules from the same reading of the draft. A misreading would therefore be in both, so the first independent client is the real test.
 
@@ -122,14 +117,13 @@ The test client was written together with the modules from the same reading of t
 
 - 64-bit ARM, and Lua 5.2 and 5.3
 - a real upload service (the tests use a stand-in)
-- topics with many members or thousands of letters, and large mailboxes
+- more than 80 devices in a topic, topics with thousands of letters, and large mailboxes
 - delivery to a server that is unreachable for days
 
 ### Not implemented
 
 - asking for the password again before the mail key is replaced
-- replacing the key of the mail service. The code can hold several, but there is no command for it.
+- *Account Recovery Code* (`urn:xmpp:recovery-code:0`) has no server part here. The backup of the mail key is stored, whatever protects it.
 - push notifications with the community module `mod_cloud_notify` for Prosody 0.12
-- publishing the content of a key directory as a signed file
 - a limit on topics from strangers that holds against a hostile mail service. The own server counts topics, but has to believe the service about who wrote.
 - importing or exporting mail, and any connection to Internet e-mail

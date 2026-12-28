@@ -27,3 +27,10 @@ module:hook("iq-set/host/urn:test:mail:delete", function (event)
 	event.origin.send(st.reply(event.stanza));
 	return true;
 end);
+
+-- Loses the stored record and letter of an entry
+module:hook("iq-set/host/urn:test:mail:lose", function (event)
+	assert(module:context(module.host):open_store("mail1_entries"):set(event.stanza.tags[1].attr.entry, nil));
+	event.origin.send(st.reply(event.stanza));
+	return true;
+end);

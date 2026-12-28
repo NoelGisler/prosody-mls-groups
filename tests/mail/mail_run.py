@@ -1,4 +1,4 @@
-"""python3 mail_run.py --native ../../xmpp_mail.so [--prosody 'command'] [--storage sql|internal] [--push] [scenario ...]"""
+"""python3 mail_run.py --native ../../xmpp_mls.so [--mlsclient PATH] [--prosody 'command'] [--storage sql|internal] [--push] [scenario ...]"""
 import argparse, asyncio, inspect, os, shutil, sys, tempfile, time, traceback
 import mail_harness as harness, mail_tests as tests
 
@@ -7,6 +7,7 @@ async def main():
     p = argparse.ArgumentParser()
     p.add_argument("--prosody", default="prosody")
     p.add_argument("--native", required=True)
+    p.add_argument("--mlsclient", default=os.path.join(os.path.dirname(harness.HERE), "mlsclient/target/release/mlsclient"))
     p.add_argument("--storage", default="sql")
     p.add_argument("--extra", default="", help="additional global configuration")
     p.add_argument("--push", action="store_true", help="test Push Notifications with mod_cloud_notify, which is part of Prosody 13")
@@ -23,7 +24,7 @@ async def main():
     root = tempfile.mkdtemp(prefix="mailtest-")
     harness.certs = harness.make_certificates(root)
     harness.upload = harness.Upload(harness.certs)
-    harness.crypto = harness.Crypto()
+    harness.harness.mls = harness.harness.Mls(a.mlsclient)
     await harness.upload.start()
     servers = {h: harness.Server(h, root, [f"{u}-{n.replace('_', '-')}" for n in chosen for u in people], a) for h in harness.NAMES}
     for s in servers.values():

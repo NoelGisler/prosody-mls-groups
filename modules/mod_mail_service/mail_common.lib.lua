@@ -1,5 +1,5 @@
--- What the modules for "Mail Topics" (urn:xmpp:mail-topics:0) and "Mail History" (urn:xmpp:mail-history:0) have in common:
--- errors, entries and their records, and large data (section 8.4).
+-- What the two modules for "Mail Topics" (urn:xmpp:mail-topics:1) have in common:
+-- errors, entries and their records, and large data (section 8.7).
 -- luacheck: globals module prosody
 
 local st = require "util.stanza";
@@ -17,9 +17,9 @@ local long_id = require "util.id".long;
 local dm = require "util.datamanager";
 local now = os.time;
 
-local xmlns_mail = "urn:xmpp:mail-topics:0";
-local xmlns_history = "urn:xmpp:mail-history:0";
-local lib = { xmlns = xmlns_mail, xmlns_history = xmlns_history };
+local xmlns_mail = "urn:xmpp:mail-topics:1";
+local xmlns_mls = "urn:xmpp:mls:0";
+local lib = { xmlns = xmlns_mail };
 
 -- Letters whose Base64 is larger than this go by HTTP
 local inline_limit = module:get_option_number("mail_inline_limit", 65536);
@@ -42,6 +42,19 @@ local function decode(text)
 end
 lib.decode = decode;
 
+-- Base64url without padding, as in JSON Web Signatures
+function lib.to_url(data) return (base64.encode(data):gsub("[+/=]", { ["+"] = "-", ["/"] = "_", ["="] = "" })); end
+local function from_url(text)
+	if not text:match("^[%w_-]+$") or #text % 4 == 1 then return nil; end
+	return base64.decode((text:gsub("[-_]", { ["-"] = "+", ["_"] = "/" }))..("="):rep(-#text % 4));
+end
+
+-- The same in standard form, for comparing
+function lib.canonical(text)
+	local raw = decode(text);
+	return raw and base64.encode(raw);
+end
+
 function lib.sha256(data) return base64.encode(hashes.sha256(data)); end
 local sha256 = lib.sha256;
 
@@ -50,6 +63,8 @@ local function is_hash(text)
 	return text ~= nil and #text == 44 and text:match("^[%w+/]+=$") ~= nil;
 end
 lib.is_hash = is_hash;
+
+function lib.is_id(text) return text ~= nil and #text == 32 and text:match("^[0-9a-f]+$") ~= nil; end
 
 function lib.is_side(text) return text:match("^[0-9a-f]+$") ~= nil and #text == 16; end
 
@@ -65,12 +80,11 @@ function lib.is_account(jid)
 	return node ~= nil and resource == nil and jid_prep(jid) == jid;
 end
 
--- Children that are ours, or in another namespace. Those built here have none of their own.
-local function each(el, name, xmlns)
-	xmlns = xmlns or xmlns_mail;
+-- Children that are ours. Those built here have none of their own.
+local function each(el, name)
 	local list = {};
 	for _, child in ipairs(el.tags) do
-		if (not name or child.name == name) and (child.attr.xmlns == nil or child.attr.xmlns == xmlns) then list[#list+1] = child; end
+		if (not name or child.name == name) and (child.attr.xmlns == nil or child.attr.xmlns == xmlns_mail) then list[#list+1] = child; end
 	end
 	return list;
 end
@@ -93,12 +107,6 @@ function lib.el(name, attr)
 	return st.stanza(name, attr);
 end
 
-function lib.history_el(name, attr)
-	attr = attr or {};
-	attr.xmlns = xmlns_history;
-	return st.stanza(name, attr);
-end
-
 function lib.bad(text) return mkerr("modify", "bad-request", nil, text); end
 function lib.unknown() return mkerr("cancel", "item-not-found"); end
 local bad = lib.bad;
@@ -109,7 +117,13 @@ function lib.send_error(origin, stanza, e)
 		e = mkerr("wait", "internal-server-error");
 	end
 	local reply = st.error_reply(stanza, e.type, e.condition, type(e.text) == "string" and e.text or nil);
-	if e.app then reply:add_child(e.app); end
+	if type(e.app) == "string" then -- from the Delivery Service
+		local attr = { xmlns = xmlns_mls };
+		for name, value in pairs(e.attr or {}) do attr[name] = value; end
+		reply:tag(e.app, attr):up();
+	elseif e.app then
+		reply:add_child(e.app);
+	end
 	origin.send(reply);
 	return true;
 end
@@ -168,44 +182,14 @@ end
 -- The waiting time before the next attempt, for something that has been tried this often
 function lib.backoff(tries) return math.min(60 * 2 ^ (tries - 1), 6 * 3600); end
 
--- Keys of a service -------------------------------------------------------------
-
-function lib.load_native()
-	local path = module:get_option_string("mail_native_library");
-	if path then
-		local open, err = package.loadlib(path, "luaopen_xmpp_mail");
-		if not open then error("Could not load "..path..": "..tostring(err)); end
-		return open();
-	end
-	local ok, native = pcall(require, "xmpp_mail");
-	if ok then return native; end
-	error("The native library xmpp_mail was not found. Set mail_native_library to the path of xmpp_mail.so. ("..tostring(native)..")");
-end
-
--- The keys of this service, the current one first: { { secret, certificate, fingerprint }, ... }.
--- Creates one if there is none.
-function lib.load_keys(native, store)
-	local host = module.host;
-	local stored, err = store:get(host);
-	if err then error("Could not read the key of "..host..": "..tostring(err)); end
-	if not stored then
-		local key = assert(native.generate("xmpp:"..host));
-		stored = { { secret = base64.encode(key.secret), certificate = base64.encode(key.certificate), created = now() } };
-		assert(store:set(host, stored));
-		module:log("info", "Created a key for %s", host);
-	end
-	local keys = {};
-	for i, key in ipairs(stored) do
-		local certificate = base64.decode(key.certificate);
-		keys[i] = { secret = base64.decode(key.secret), certificate = certificate, fingerprint = assert(native.fingerprint(certificate)) };
-	end
-	return keys;
-end
-
 -- Records and entries ----------------------------------------------------------
 
--- Reads the bytes of a record. Returns nil if it isn't one.
-local function parse_record(raw)
+-- Reads a signed record, which is a JSON Web Signature. Returns nil if it isn't one. The signature is
+-- for the clients: a topic recognises its own records by their ID, and an own server takes what the topic sends.
+local function parse_record(jws)
+	local payload = jws:match("^[%w_-]+%.([%w_-]+)%.[%w_-]+$");
+	local raw = payload and from_url(payload);
+	if not raw then return nil; end
 	local ok, doc = pcall(parse_xml, raw);
 	if not ok or not doc or doc.name ~= "record" or doc.attr.xmlns ~= xmlns_mail then return nil; end
 	local attr = doc.attr;
@@ -216,6 +200,7 @@ local function parse_record(raw)
 	end
 	local record = {
 		topic = attr.topic, side = attr.side, part = attr.part, number = number, received = received;
+		group = attr["group-id"], epoch = tonumber(attr.epoch);
 		author = attr.author, previous = attr.previous, ended = lib.bool(attr.ended) or false;
 		members = {}, changes = {}, files = {};
 	};
@@ -233,9 +218,6 @@ local function parse_record(raw)
 			record.changes[#record.changes+1] = { name = el.name, attr = el.attr };
 		end
 	end
-	-- Of what other documents add, only this matters to a server
-	local continues = each(doc, "continues", xmlns_history)[1];
-	record.continues = continues and continues.attr.topic;
 	return record;
 end
 
@@ -266,40 +248,54 @@ local function parse_data(el)
 end
 lib.parse_data = parse_data;
 
-function lib.key_packet(el)
-	local text = el:get_text() or "";
-	if text:match("^%s*$") then return nil; end
-	local raw = decode(text);
-	if not raw or #raw > 2048 then error(bad("Invalid key packet")); end
-	return base64.encode(raw);
+-- An encrypted object of MLS as { raw } or { size, sha256, url }
+local function parse_mls(el, name)
+	local object = el:get_child(name, xmlns_mls) or el:get_child(name);
+	if not object then return nil; end
+	local ref = parse_data(object);
+	ref.element = name;
+	return ref;
 end
 
--- The key packets of an account for an entry: { [""] = that of the author, [jid] = one that this
--- member has handed over later }. Nobody can tell on a server whether a packet is any good, so
--- that nobody may replace one of somebody else.
-function lib.with_key(keys, from, packet)
-	if not packet then return keys; end
-	keys = keys or {};
-	keys[from or ""] = packet;
-	return keys;
+-- The <commit/>, <commit-file/> and <welcome/> elements in an entry, in their order:
+-- { { name, epoch, proposals = { Base64 }, devices = { ID }, objects = { as from parse_data, with 'element' } } }
+-- A <commit-file/> is passed on unread and has only 'name' and one object.
+local function parse_changes_of_group(el)
+	local list = {};
+	for _, c in ipairs(el.tags) do
+		if c.attr.xmlns == xmlns_mls and (c.name == "commit" or c.name == "welcome") then
+			local epoch = tonumber(c.attr.epoch);
+			if not epoch then error(bad("Epoch is missing")); end
+			local item = { name = c.name, epoch = epoch, proposals = {}, devices = {}, objects = {} };
+			for _, part in ipairs(c.tags) do
+				if part.name == "proposal" then
+					item.proposals[#item.proposals+1] = lib.canonical(part:get_text()) or error(bad("Invalid <proposal/>"));
+				elseif part.name == "device" then
+					item.devices[#item.devices+1] = part.attr.id;
+				end
+			end
+			for _, name in ipairs(c.name == "commit" and { "handshake" } or { "welcome-message", "tree" }) do
+				item.objects[#item.objects+1] = parse_mls(c, name) or error(bad("<"..name.."/> is missing"));
+			end
+			list[#list+1] = item;
+		elseif c.attr.xmlns == el.attr.xmlns and c.name == "commit-file" then
+			local ref = parse_data(c);
+			if not ref.url then error(bad("The address of <commit-file/> is missing")); end
+			ref.element = c.name;
+			list[#list+1] = { name = c.name, objects = { ref } };
+		end
+	end
+	return list;
 end
 
 -- Reads an <entry/>. What it contains agrees with its record, but it can lack something.
--- Returns { id, raw, record, signature, keys, data, files }
+-- Returns { id, raw (the signed record), record, group, data, files, topic_key }
 function lib.parse_entry(el)
 	local record_el = child(el, "record");
-	local raw = record_el and decode(record_el:get_text());
-	local record = raw and #raw <= 1024 * 1024 and parse_record(raw);
+	local raw = record_el and (record_el:get_text() or ""):gsub("%s+", "");
+	local record = raw and #raw <= 1536 * 1024 and parse_record(raw);
 	if not record then error(bad("Invalid record")); end
-	local entry = { id = sha256(raw), raw = raw, record = record, files = {} };
-	if record_el.attr.signature then
-		local signature = decode(record_el.attr.signature);
-		if not signature or #signature > 2048 then error(bad("Invalid signature")); end
-		entry.signature = base64.encode(signature);
-	end
-	for _, key in ipairs(each(el, "key")) do
-		entry.keys = lib.with_key(entry.keys, key.attr.from, lib.key_packet(key));
-	end
+	local entry = { id = sha256(raw), raw = raw, record = record, files = {}, group = parse_changes_of_group(el), topic_key = child(el, "topic-key") };
 	local data = child(el, "data");
 	if data then
 		entry.data = parse_data(data);
@@ -544,11 +540,49 @@ local function fetch(ref)
 	return download(ref.url, ref.size);
 end
 
--- Gets the letter and the files of an entry ('data', 'files'), one after the other.
--- Promise of a table to pass to lib.keep or lib.drop
-function lib.collect(data, files, max_letter, max_file)
-	local owner = "new/"..new_id();
-	local held = { owner = owner, files = {}, names = {} };
+-- Puts data that is at hand to what was collected for an entry. Returns { size, sha256, text or name }
+function lib.hold(held, raw)
+	local ref, text = { size = #raw, sha256 = sha256(raw) }, base64.encode(raw);
+	if #text <= inline_limit then
+		ref.text = text;
+	else
+		ref.name = put(raw, held.owner);
+		held.names[#held.names+1] = ref.name;
+	end
+	return ref;
+end
+
+-- The same for something that is always a file
+local function hold_file(held, raw)
+	local ref = { size = #raw, sha256 = sha256(raw), name = put(raw, held.owner) };
+	held.names[#held.names+1] = ref.name;
+	return ref;
+end
+
+-- A commit for an entry. If it is large, or the entry contains much already, the whole element becomes a file.
+function lib.hold_commit(held, epoch, proposals, handshake)
+	local el = st.stanza("commit", { xmlns = xmlns_mls, epoch = int(epoch) });
+	for _, proposal in ipairs(proposals) do el:text_tag("proposal", proposal); end
+	el:text_tag("handshake", base64.encode(handshake));
+	local text = tostring(el);
+	held.commits = (held.commits or 0) + #text;
+	if held.commits > inline_limit then
+		held.commits = held.commits - #text;
+		local ref = hold_file(held, text);
+		ref.element = "commit-file";
+		return { name = "commit-file", objects = { ref } };
+	end
+	local object = lib.hold(held, handshake);
+	object.element = "handshake";
+	return { name = "commit", epoch = epoch, proposals = proposals, objects = { object } };
+end
+
+function lib.new_held() return { owner = "new/"..new_id(), files = {}, names = {} }; end
+
+-- Gets the letter and the files of an entry ('data', 'files') and the changes of its MLS group, if there
+-- are any, one after the other. Promise of a table to pass to lib.keep or lib.drop
+function lib.collect(data, files, max_letter, max_file, group)
+	local held = lib.new_held();
 	local function too_large() return promise.reject(mkerr("modify", "policy-violation", nil, "Too large")); end
 	local function get(ref, max)
 		if ref.size > max then return too_large(); end
@@ -563,21 +597,23 @@ function lib.collect(data, files, max_letter, max_file)
 	local work = promise.resolve();
 	if data then
 		work = work:next(function () return get(data, max_letter); end):next(function (raw)
-			local text = base64.encode(raw);
-			held.data = { size = #raw, sha256 = data.sha256 };
-			if #text <= inline_limit then
-				held.data.text = text;
-			else
-				held.data.name = put(raw, owner);
-				held.names[#held.names+1] = held.data.name;
-			end
+			held.data = lib.hold(held, raw);
 		end);
 	end
 	for i, file in ipairs(files) do
 		work = work:next(function () return get(file, max_file); end):next(function (raw)
-			held.files[i] = { size = #raw, sha256 = file.sha256, name = put(raw, owner) };
-			held.names[#held.names+1] = held.files[i].name;
+			held.files[i] = hold_file(held, raw);
 		end);
+	end
+	for i, change in ipairs(group or {}) do
+		held.group = held.group or {};
+		held.group[i] = { name = change.name, epoch = change.epoch, proposals = change.proposals, devices = change.devices, objects = {} };
+		for n, object in ipairs(change.objects) do
+			work = work:next(function () return get(object, max_letter); end):next(function (raw)
+				held.group[i].objects[n] = (change.name == "commit-file" and hold_file or lib.hold)(held, raw);
+				held.group[i].objects[n].element = object.element;
+			end);
+		end
 	end
 	return work:next(function () return held; end, function (e)
 		lib.drop(held);
@@ -597,10 +633,15 @@ function lib.keep(held, owner)
 	end
 end
 
--- 'item' is what is stored for an entry: { record, signature, data, files }
+-- 'item' is what is stored for an entry: { record, data, files, group }
 function lib.release_all(item, owner)
 	if item.data and item.data.name then lib.release(item.data.name, owner); end
 	for _, file in ipairs(item.files or {}) do lib.release(file.name, owner); end
+	for _, change in ipairs(item.group or {}) do
+		for _, object in ipairs(change.objects) do
+			if object.name then lib.release(object.name, owner); end
+		end
+	end
 end
 
 local function reference(name, ref, owner)
@@ -613,18 +654,45 @@ local function reference(name, ref, owner)
 	return st.stanza(name, { size = int(ref.size), sha256 = ref.sha256, url = base_url..ref.name.."/"..mine.token });
 end
 
--- The <entry/> for what is stored. 'keys' are the key packets of the account that gets it, or nil.
-function lib.entry_element(item, owner, keys, record_only)
-	local el = st.stanza("entry"):tag("record", { signature = item.signature }):text(item.record):up();
-	if record_only then return el; end
-	if keys and keys[""] then el:text_tag("key", keys[""]); end
-	for from, packet in pairs(keys or {}) do
-		if from ~= "" then el:text_tag("key", packet, { from = from }); end
+local function blob_element(name, ref, owner)
+	return ref.text and st.stanza(name):text(ref.text) or reference(name, ref, owner);
+end
+
+-- Whether everything is there that is needed to hand out this entry
+function lib.has_all(item, owner)
+	local function there(ref)
+		local blob = ref.name and blobs:get(ref.name);
+		return ref.text ~= nil or blob ~= nil and blob.refs[owner] ~= nil;
 	end
-	if item.data then
-		local data = item.data.text and st.stanza("data"):text(item.data.text) or reference("data", item.data, owner);
-		if data then el:add_child(data); end
+	if item.data and not there(item.data) then return false; end
+	for _, file in ipairs(item.files or {}) do
+		if not there(file) then return false; end
 	end
+	return true;
+end
+
+-- The <entry/> for what is stored. 'what' is "record" (only this), "letter" (without what has happened to
+-- the MLS group), or an account that gets everything that is meant for it.
+function lib.entry_element(item, owner, what)
+	local el = st.stanza("entry"):text_tag("record", item.record);
+	if what == "record" then return el; end
+	for _, change in ipairs(what ~= "letter" and item.group or {}) do
+		if change.name == "commit-file" then
+			local ref = reference(change.name, change.objects[1], owner);
+			if ref then el:add_child(ref); end
+		elseif not change.account or change.account == what then
+			el:tag(change.name, { xmlns = xmlns_mls, epoch = int(change.epoch) });
+			for _, device in ipairs(change.devices or {}) do el:tag("device", { id = device }):up(); end
+			for _, proposal in ipairs(change.proposals or {}) do el:text_tag("proposal", proposal); end
+			for _, object in ipairs(change.objects) do
+				local child_el = blob_element(object.element, object, owner);
+				if child_el then el:add_child(child_el); end
+			end
+			el:up();
+		end
+	end
+	local data = item.data and blob_element("data", item.data, owner);
+	if data then el:add_child(data); end
 	for _, file in ipairs(item.files or {}) do
 		local ref = reference("file", file, owner);
 		if ref then el:add_child(ref); end
@@ -633,6 +701,13 @@ function lib.entry_element(item, owner, keys, record_only)
 end
 
 -- Roughly the number of bytes that an element from entry_element takes in a stanza
-function lib.weight(item) return #item.record + (item.data and item.data.text and #item.data.text or 0) + 1000; end
+function lib.weight(item)
+	local weight = #item.record + (item.data and item.data.text and #item.data.text or 0) + 1000;
+	for _, change in ipairs(item.group or {}) do
+		for _, object in ipairs(change.objects) do weight = weight + (object.text and #object.text or 0); end
+		for _, proposal in ipairs(change.proposals or {}) do weight = weight + #proposal; end
+	end
+	return weight;
+end
 
 return lib;

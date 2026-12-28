@@ -1,8 +1,8 @@
 """The scenarios. Each uses accounts of its own, so they run at the same time."""
-import asyncio, hashlib, os, secrets, urllib.error
+import asyncio, hashlib, os, re, secrets, urllib.error
 import xml.etree.ElementTree as ET
 import mail_harness as harness
-from mail_harness import N, T, NH, TH, Mail, Record, Error, b64, bin_, sha, download
+from mail_harness import M, N, T, TM, Mail, Record, Error, b64, bin_, sha, download
 
 side_id = lambda: secrets.token_hex(8)
 
@@ -31,38 +31,61 @@ async def become_unknown(topic, *clients):
 
 # Keys
 
-async def test_keys(who, _):
-    alice, bob, stranger = await people(who, "a.test", "b.test", "c.test")
-    k = (await alice.iq("get", f"<keys xmlns='{N}'/>"))[0]
-    assert k.find(T + "certificate").text == alice.certificate and bin_(k.find(T + "key-backup").text) == b"backup"
-    # Others get the certificate only
-    for x in (bob, stranger):
-        c = (await x.iq("get", f"<certificate xmlns='{N}' topic='q7m2x9k4t8v3w6z1c5b0@mail.a.test'/>", alice.bare))[0]
-        assert c.text == alice.certificate
-    await bob.fails("item-not-found", "get", f"<certificate xmlns='{N}'/>", "nobody@a.test")
-    await bob.fails("service-unavailable", "get", f"<keys xmlns='{N}'/>", alice.bare)
+async def test_mail_key(who, _):
+    alice, bob = await people(who, "a.test", "b.test")
+    get = lambda x: x.iq("get", f"<mail-key xmlns='{N}'/>")
+    old = alice.mail_keys[alice.bare][0]
+    k = (await get(alice))[0]
+    assert k.get("id") == old and k.text == alice.backup
+    await bob.fails("service-unavailable", "get", f"<mail-key xmlns='{N}'/>", alice.bare)
     await bob.fails("service-unavailable", "get", f"<mailbox xmlns='{N}'/>", alice.bare)
-    # Another key needs 'replace'
     laptop = await who("alice", "a.test", "laptop").setup(False)
-    old = alice.fingerprint
-    new = harness.crypto("key", name=alice.bare + " new", jid=alice.bare)
-    xml = f"<keys xmlns='{N}'%s><certificate>{new['certificate']}</certificate></keys>"
-    await alice.fails("conflict", "set", xml % "")
-    await alice.iq("set", f"<keys xmlns='{N}'><certificate>{alice.certificate}</certificate></keys>")
-    await alice.iq("set", xml % " replace='stolen'")
-    m = await laptop.wait(lambda m: m.find(T + "certificate") is not None, "new certificate")
-    assert m.find(T + "certificate").text == new["certificate"]
-    assert (await bob.iq("get", f"<certificate xmlns='{N}'/>", alice.bare))[0].text == new["certificate"]
-    assert (await bob.iq("get", f"<certificate xmlns='{N}' fingerprint='{old}'/>", alice.bare))[0].text == alice.certificate
-    await bob.fails("item-not-found", "get", f"<certificate xmlns='{N}' fingerprint='{'0' * 64}'/>", alice.bare)
-    for junk in ("AAAA", b64(b"\xc6\x2a\x04" + bytes(50)), "no-base64"):
-        await alice.fails("bad-request" if junk[0] == "n" else "not-acceptable", "set", f"<keys xmlns='{N}' replace='lost'><certificate>{junk}</certificate></keys>")
-    # The link to the key for chat
-    await bob.fails("item-not-found", "get", f"<key-link xmlns='{N}'/>", alice.bare)
-    link = f"<key-link mail='{b64(bytes(154))}' chat='{b64(bytes(64))}'>{b64(b'<key-statement/>')}</key-link>"
-    await alice.iq("set", f"<keys xmlns='{N}'>{link}</keys>")
-    l = (await bob.iq("get", f"<key-link xmlns='{N}'/>", alice.bare))[0]
-    assert bin_(l.text) == b"<key-statement/>" and l.get("mail") and l.get("chat")
+    topic, first = await alice.start("Hello", bob)
+    await alice.iq("set", f"<private xmlns='{N}' version='1'>{b64(b'x')}</private>")
+    # A new backup of the same key, or another key
+    await alice.iq("set", alice.mail_key_xml())
+    new = secrets.token_hex(16)
+    await alice.fails("conflict", "set", alice.mail_key_xml(new))
+    await alice.fails("conflict", "set", alice.mail_key_xml(new, " replace='stolen'"))
+    await alice.fails("conflict", "set", alice.mail_key_xml(new, f" replace='stolen' previous='{'0' * 32}'"))
+    for xml in (alice.mail_key_xml("ABC"), alice.mail_key_xml(new, " replace='yes'"), alice.mail_key_xml(new, size=20)):
+        await alice.fails("bad-request", "set", xml)
+    await alice.iq("set", alice.mail_key_xml(new, f" replace='stolen' previous='{old}'", 124))
+    assert (await laptop.wait(lambda m: m.find(T + "mail-key") is not None, "new mail key")).find(T + "mail-key").get("id") == new
+    # Topic keys stay under the old key until they come under the new one
+    keys = lambda x: x.iq("get", f"<topic-keys xmlns='{N}'/>")
+    k = (await keys(alice))[0]
+    assert k.get("complete") == "true" and [(x.get("mail-key"), x.get("topic"), x.get("group-id"), x.get("epoch")) for x in k] == [(old, topic, first.gid, str(first.epoch))]
+    put = lambda id_, attr="": f"<topic-keys xmlns='{N}' mail-key='{id_}'>{alice.key_xml(topic, None, first.gid, first.epoch, secrets.token_bytes(32), attr)}</topic-keys>"
+    await alice.fails("conflict", "set", put(old))
+    await alice.iq("set", put(new))
+    one = (await keys(alice))[0][0]
+    assert one.get("mail-key") == new
+    # The first one stays, unless it is wrong
+    await alice.iq("set", put(new))
+    assert (await keys(alice))[0][0].text == one.text
+    await alice.iq("set", put(new, " replace='true'"))
+    assert (await keys(alice))[0][0].text != one.text
+    # Pages
+    many = "".join(alice.key_xml(topic, "0123456789abcdef", b64(b"g"), i, bytes(32)) for i in range(5))
+    await alice.iq("set", f"<topic-keys xmlns='{N}' mail-key='{new}'>{many}</topic-keys>")
+    cursor, seen = "", []
+    while True:
+        k = (await alice.iq("get", f"<topic-keys xmlns='{N}' max='4'{cursor}/>"))[0]
+        seen += [(x.get("side"), x.get("epoch")) for x in k]
+        cursor = f" after='{k.get('cursor')}'"
+        if k.get("complete") == "true":
+            break
+        assert len(k) == 4
+    assert seen == [(None, str(first.epoch)), *(("0123456789abcdef", str(i)) for i in range(5))]
+    for bad in (many.replace("epoch='1'", ""), many.replace(topic, "x"), re.sub(">[^<]+<", ">AAAA<", many)):
+        await alice.fails("bad-request", "set", f"<topic-keys xmlns='{N}' mail-key='{new}'>{bad}</topic-keys>")
+    # Starting over deletes what nobody can open
+    await alice.iq("set", alice.mail_key_xml(old, " replace='lost'"))
+    assert len((await keys(alice))[0]) == 0 and (await alice.iq("get", f"<private xmlns='{N}'/>"))[0].get("version") is None
+    laptop.items = []
+    await laptop.fetch()
+    assert not [i for i in laptop.items if i.tag == T + "private"]
 
 
 async def test_private_data(who, _):
@@ -97,18 +120,18 @@ async def test_limits(who, _):
     l = (await alice.iq("get", f"<limits xmlns='{N}'/>", "mail.a.test"))[0]
     assert l.get("max-letter") == "200000" and l.get("delivery") == "30"
     d = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", "mail.a.test"))[0]
-    assert {N, NH} <= {f.get("var") for f in d} and ("collaboration", "mail-topics") in [(i.get("category"), i.get("type")) for i in d]
+    assert N in {f.get("var") for f in d} and ("collaboration", "mail-topics") in [(i.get("category"), i.get("type")) for i in d]
     # The service is found once, whether it is directly below the domain of the users or further down
     dave = await who("dave", "c.test").setup()
     for x, domain, service in ((alice, "a.test", "mail.a.test"), (dave, "c.test", "mail.xmpp.c.test")):
         items = (await x.iq("get", "<query xmlns='http://jabber.org/protocol/disco#items'/>", domain))[0]
         assert [i.get("jid") for i in items].count(service) == 1, ET.tostring(items)
-    d = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", "a.test"))[0]
-    assert NH + "#directory" in [f.get("var") for f in d]
     d = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", alice.bare))[0]
     assert N in [f.get("var") for f in d]
     s = (await alice.iq("get", f"<storage xmlns='{N}'/>"))[0]
     assert s.get("unfetched") == "keep" and s.get("backup-used") == "0"
+    k = await alice.service_keys("mail.a.test")
+    assert len(k) == 1 and k[0].get("from") and k[0].get("until") is None
 
 
 # Topics
@@ -130,8 +153,8 @@ async def test_planning(who, _):
     orders = [[r.id for r in x.threads[topic, None]] for x in all_]
     assert orders[0] == orders[1] == orders[2] == orders[3] and len(orders[0]) == 4
     # The same request again leads to the same entry
-    sealed = alice.seal(topic, "Booked", bare(*all_), "<end/>")
-    xml = alice.post_xml(topic, "", bare(*all_), "<end/>", sealed=sealed)
+    prepared = await alice.prepare(topic, "<end/>")
+    xml = alice.post_xml(topic, "Booked", bare(*all_), "<end/>", prepared=prepared)
     a, b = await asyncio.gather(alice.iq("set", xml, topic), alice.iq("set", xml, topic))
     a, b = Record(a[0][0]), Record(b[0][0])
     assert a.id == b.id and a.ended and a.change == "end" and a.number == 5
@@ -166,9 +189,18 @@ async def test_refusals(who, _):
     await alice.fails("bad-request", "set", post(alice, [*both, "Carol@a.test"], "<add jid='Carol@a.test' history='all'/>"), topic)
     await alice.fails("conflict", "set", post(alice, both, f"<add jid='{bob.bare}' history='all'/>"), topic, "members-changed")
     await alice.fails("bad-request", "set", post(alice, [*both, carol.bare], f"<add jid='{carol.bare}'/>"), topic)
-    for change in (f"<add jid='{carol.bare}' history='some'/>", "<other xmlns='urn:test:other'/>", f"<other xmlns='{NH}'/>"):
+    for change in (f"<add jid='{carol.bare}' history='some'/>", "<other xmlns='urn:test:other'/>"):
         await alice.fails("feature-not-implemented", "set", post(alice, [*both, carol.bare], change), topic)
-    await alice.fails("bad-request", "set", post(alice, both, f"<end/><objection xmlns='{NH}' entry='{first.id}'/>"), topic)
+    # A letter that can't be right, and preparing what isn't allowed
+    xml = post(alice, both)
+    for a, b in ((r" key='[^']+'", ""), (r" key-hash='[^']+'", ""), (r" key='[^']+'", " key='AAAA'"), (r" epoch='1'", ""), (r"<data.*</data>", "")):
+        await alice.fails("bad-request", "set", re.sub(a, b, xml), topic)
+    prepare = lambda x, change="", to=both, t=topic: x.prepare_xml(t, change, None, to)
+    await carol.fails("item-not-found", "set", prepare(carol), topic)
+    await bob.fails("forbidden", "set", prepare(bob, f"<remove jid='{alice.bare}'/>"), topic)
+    await alice.fails("conflict", "set", prepare(alice, f"<add jid='{bob.bare}' history='all'/>"), topic, "members-changed")
+    await alice.fails("bad-request", "set", prepare(alice).replace(alice.id, "x"), topic)
+    await carol.fails("conflict", "set", prepare(carol, "<start/>", [carol.bare]), topic, "address-taken")
     # Starting
     new = "abcdefghij0123456789@mail.a.test"
     await alice.fails("jid-malformed", "set", post(alice, both, "<start/>", "short@mail.a.test"), "short@mail.a.test")
@@ -177,10 +209,12 @@ async def test_refusals(who, _):
     await alice.fails("policy-violation", "set", post(alice, [alice.bare, *(f"u{i}@b.test" for i in range(200))], "<start/>", new), new)
     big = alice.post_xml(new, "x" * 210000, both, "<start/>", url=True)
     await alice.fails("policy-violation", "set", big, new)
+    await bob.fails("forbidden", "set", prepare(bob, "<start/>", both[::-1], new), new)
     # Nothing of this has left a trace
     assert [r.id for r in await alice.history(topic)] == [first.id]
     # Members whose account has no mail are out at once
     topic, _ = await alice.start("Hi", dave, type("X", (), {"bare": "nobody@b.test"}))
+    assert alice.refused == ["nobody@b.test"] and not alice.no_device
     r = await dave.until(lambda r: r.change == "left")
     assert r.author is None and r.members == bare(alice, dave)
 
@@ -232,9 +266,12 @@ async def test_adding(who, _):
     r = await says(bob, topic, "Welcome", now, erin, change=f"<add jid='{erin.bare}' history='all'/>")
     assert r.number == 3 and not r.since
     h = await erin.history(topic, f"before='{r.id}'")
-    assert [x.number for x in h] == [2, 1] and not any(x.key for x in h)
+    assert [x.number for x in h] == [2, 1] and not any(x.text for x in h)
+    for n in (1, 2):  # the topic delivers them by itself, but Erin has no key
+        x = await erin.until(lambda x: x.number == n and x.side is None, known=True)
+        assert x.data_el is not None and x.text is None
     await bob.fetch()
-    await bob.reseal(topic, [x for x in bob.threads[topic, None][::-1] if x.number < 3], erin)
+    await bob.hand_over(topic, [x for x in bob.threads[topic, None][::-1] if x.number < 3], erin)
     assert (await erin.reads("One")).number == 1 and (await erin.reads("Two")).number == 2
     assert [x.text for x in await erin.history(topic)] == ["Welcome", "Two", "One"]
     # Carol adds Frank without
@@ -248,8 +285,6 @@ async def test_adding(who, _):
         for xml, type_ in ((f"<history xmlns='{N}' before='%s'/>", "get"), (f"<position xmlns='{N}' read='%s'/>", "set")):
             a, b = await frank.fails("item-not-found", type_, xml % id_, topic), await frank.fails("item-not-found", type_, xml % unknown, topic)
             assert ET.tostring(a.element) == ET.tostring(b.element)
-        key = harness.crypto("reseal", name=bob.bare, key=bob.threads[topic, None][0].key, to=frank.certificate)["key"]
-        await bob.fails("item-not-found", "set", f"<reseal xmlns='{N}' jid='{frank.bare}'><key entry='{id_}'>{key}</key></reseal>", topic)
     # Receipts for what he can't see are left out
     await bob.iq("set", f"<position xmlns='{N}' delivered='{f.id}' read='{r.id}'/>", topic)
     p = (await frank.wait(lambda m: m.find(T + "positions") is not None, "receipt")).find(f"{T}positions/{T}position")
@@ -267,9 +302,11 @@ async def test_adding(who, _):
     r = await says(frank, topic, "Dave too", now, dave, change=f"<add jid='{dave.bare}' history='all'/>")
     assert r.since == {frank.bare: f.part, dave.bare: f.part} and r.number == 2
     await frank.fetch()
-    await frank.reseal(topic, [x for x in frank.threads[topic, None] if x.id == f.id], dave)
+    await frank.hand_over(topic, [x for x in frank.threads[topic, None] if x.id == f.id], dave)
     await dave.reads("Frank, hi")
     assert [x.id for x in await dave.history(topic)] == [r.id, f.id]
+    # A new epoch for each addition, so no key opens letters from before and after it
+    assert len({x.epoch for x in (first, r, f)}) == 3
 
 
 async def test_members_leave(who, _):
@@ -281,7 +318,7 @@ async def test_members_leave(who, _):
     # Removing
     r = await says(alice, topic, "Bye Dave", all_[:3], bob, change=f"<remove jid='{dave.bare}'/>")
     d = await dave.until(lambda x: x.change == "remove")
-    assert d.id == r.id and d.key is None and d.data_el is None and r.members == bare(alice, bob, carol)
+    assert d.id == r.id and not d.group and d.data_el is None and r.members == bare(alice, bob, carol)
     assert (await carol.until(lambda x: x.side == s and x.change == "left")).members == [carol.bare]
     await dave.fails("item-not-found", "get", f"<history xmlns='{N}'/>", topic)
     # Handing over, and the order of succession
@@ -295,20 +332,19 @@ async def test_members_leave(who, _):
     # Whoever returns is last
     r = await says(alice, topic, "Carol is back", (alice, bob, carol), carol, change=f"<add jid='{carol.bare}' history='none'/>")
     assert r.members == bare(alice, bob, carol)
-    # Blocking: no certificate for this topic, and nothing arrives
+    # Blocking: the topic gets no KeyPackages, and nothing arrives
     await bob.leave(topic, " block='true'")
     await alice.until(lambda x: x.change == "left" and x.author == bob.bare)
-    await alice.fails("item-not-found", "get", f"<certificate xmlns='{N}' topic='{topic}'/>", bob.bare)
-    await alice.iq("get", f"<certificate xmlns='{N}'/>", bob.bare)
     back = lambda t: says(alice, topic, t, (alice, carol, bob), carol, change=f"<add jid='{bob.bare}' history='none'/>")
     await back("Bob again")
+    assert alice.refused == [bob.bare]
     r = await carol.until(lambda x: x.change == "left" and x.author is None and x.side is None, known=True)
     assert r.author is None and bob.bare not in r.members
     await bob.fetch()
     assert not [x for t in bob.threads.values() for x in t if x.text == "Bob again"]
     await bob.leave(topic, " block='false'")
-    await alice.iq("get", f"<certificate xmlns='{N}' topic='{topic}'/>", bob.bare)
     await back("Bob at last")
+    assert not alice.refused
     await bob.reads("Bob at last")
     # When all are gone, the topic is deleted, and its address isn't used again
     for x in (alice, carol, bob):
@@ -332,12 +368,12 @@ async def test_receipts(who, _):
     for x in (alice, laptop):
         p = (await x.wait(lambda m: m.find(T + "positions") is not None, "receipt")).find(f"{T}positions/{T}position")
         assert p.get("jid") == bob.bare and p.get("delivered") == r.id and p[0].get("entry") == r.id
-    # Handing in the key again settles it
-    await alice.fetch()
-    await alice.reseal(topic, [alice.last(topic)], bob)
-    await bob.until(lambda x: x.id == r.id, "entry with the new key")
-    p = (await alice.iq("get", f"<positions xmlns='{N}'/>", topic))[0]
-    assert len(p[0]) == 0
+    # 'read' alone says nothing about this, but with 'delivered', the list is complete
+    unreadable = lambda p: [u.get("entry") for u in p[0][0]]
+    await bob.iq("set", f"<position xmlns='{N}' read='{r.id}'/>", topic)
+    assert unreadable(await alice.iq("get", f"<positions xmlns='{N}'/>", topic)) == [r.id]
+    await bob.iq("set", f"<position xmlns='{N}' delivered='{r.id}'/>", topic)
+    assert unreadable(await alice.iq("get", f"<positions xmlns='{N}'/>", topic)) == []
     await bob.fails("item-not-found", "set", f"<position xmlns='{N}' read='{sha(b'x')}'/>", topic)
 
 
@@ -383,36 +419,204 @@ async def test_asking(who, _):
     assert not left[alice.bare] and not left[frank.bare] and len(left[bob.bare]) == 1, left  # Bob has heard Carol
 
 
-async def test_missing_certificate(who, _):
-    alice, bob = await people(who, "a.test", "b.test")
-    kept = Mail.certificates.pop(bob.bare)
-    topic, first = await alice.start("Hello", bob)
-    r = await bob.until(lambda r: r.id == first.id)
-    assert r.key is None and r.data_el is not None
-    Mail.certificates[bob.bare] = kept
-    await alice.fetch()
-    await alice.reseal(topic, [alice.last(topic)], bob)
-    await bob.reads("Hello")
+async def test_devices(who, _):
+    """Devices that come and go"""
+    alice, bob, carol = all_ = await people(who, "a.test", "b.test", "a.test")
+    topic, _ = await alice.start("One", bob, carol)
+    s = side_id()
+    await alice.post(topic, "Side", bare(alice, bob), "<start/>", s)
+    await bob.reads("One"), await bob.reads("Side")
+    # A new device reads everything with the stored topic keys, although it is in no group
+    laptop = await who("bob", "b.test", "laptop").setup(False)
+    assert (await laptop.reads("One")).number == 1 and (await laptop.reads("Side")).side == s
+    assert laptop.epoch(topic) is None
+    # The next letter adds it, even if the author thinks that nothing has changed
+    r = await says(alice, topic, "Two", all_, bob, carol, laptop, at_once=True)
+    assert alice.repeated == "proposals-pending" and r.epoch == 2 and laptop.epoch(topic) == 2
+    assert (await says(laptop, topic, "Three", all_, bob, alice, at_once=True)).epoch == 2 and laptop.repeated is None
+    # In the side thread, it joins by itself. The others learn of this with the next entry.
+    r = await laptop.post(topic, "Four", bare(alice, bob), side=s)
+    x = await bob.until(lambda x: x.id == r.id)
+    assert r.epoch == 2 and [c.tag for c in x.group] in ([TM + "commit"], [T + "commit-file"]) and x.text == "Four"
+    # A device is removed. It can't read what comes afterwards.
+    await bob.iq("set", f"<remove-device xmlns='{M}' device='{laptop.id}'/>")
+    await asyncio.sleep(0.3)
+    r = await says(alice, topic, "Five", all_, bob, carol, at_once=True)
+    assert r.epoch == 3 and len(alice.m("members", conv=topic)["list"]) == 3
+    box = (await laptop.iq("get", f"<mailbox xmlns='{N}'/>"))[0]
+    await laptop.follow(topic, None, r.gid, next(x for e in box if e.tag == T + "entry" and (x := Record(e)).id == r.id).group)
+    assert (r.gid, 3) not in laptop.keys and laptop.epoch(topic) is None
+    # Somebody without any device gets the letters, but can't read them
+    dave = await who("dave", "b.test").setup(packages=0)
+    everybody = *all_, dave
+    r = await says(alice, topic, "Six", everybody, bob, change=f"<add jid='{dave.bare}' history='none'/>")
+    assert alice.no_device == [dave.bare] and not alice.refused
+    x = await dave.until(lambda x: x.id == r.id)
+    assert x.text is None
+    # Nothing is pending because of him, until he publishes KeyPackages
+    await says(alice, topic, "Seven", everybody, bob, at_once=True)
+    assert alice.repeated is None
+    await dave.publish(5)
+    await asyncio.sleep(0.5)
+    await says(alice, topic, "Eight", everybody, dave, at_once=True)
+    assert alice.repeated == "proposals-pending"
+    # The key of what came before is handed over
+    await alice.hand_over(topic, [r], dave)
+    assert (await dave.reads("Six")).id == r.id
 
 
-async def test_useless_keys(who, _):
-    """A member can hand over rubbish, but not take away what others have"""
-    alice, bob, carol = await people(who, "a.test", "b.test", "a.test")
-    topic, first = await alice.start("Hello", bob, carol)
-    r = await bob.reads("Hello")
-    # Carol's packet for Bob contains the key of another letter
-    _, other = await carol.start("Other")
-    wrong = (await carol.reads("Other")).key
-    packet = harness.crypto("reseal", name=carol.bare, key=wrong, to=bob.certificate)["key"]
-    await carol.iq("set", f"<reseal xmlns='{N}' jid='{bob.bare}'><key entry='{first.id}'>{packet}</key></reseal>", topic)
-    x = await bob.until(lambda x: x.id == first.id and len(x.keys) == 2)
-    assert x.text == "Hello" and x.keys == {None: r.key, carol.bare: packet}
-    assert (await bob.history(topic))[0].keys == x.keys
-    # The same from her again takes her own place only
-    await carol.fetch()
-    await carol.reseal(topic, [carol.threads[topic, None][0]], bob)
-    x = await bob.until(lambda x: x.id == first.id)
-    assert len(x.keys) == 2 and x.keys[None] == r.key and x.keys[carol.bare] != packet
+async def test_groups(who, _):
+    """What the Delivery Service accepts and refuses"""
+    alice, bob, carol = all_ = await people(who, "a.test", "b.test", "a.test")
+    frank = await who("frank", "a.test").setup()
+    new = "bcdefghijk0123456789@mail.a.test"
+    both, three = bare(alice, bob), bare(*all_)
+    # A letter without preparation, for somebody else, or without the commit
+    await alice.fails("conflict", "set", alice.post_xml(new, "x", both, "<start/>"), new, "proposals-pending")
+    prepared = await alice.prepare(new, "<start/>", None, both)
+    await alice.fails("conflict", "set", alice.post_xml(new, "x", three, "<start/>", prepared=prepared), new, "proposals-pending")
+    alone = prepared[0].split("<commit ")[0], *prepared[1:3], 0
+    await alice.fails("conflict", "set", alice.post_xml(new, "x", both, "<start/>", prepared=alone), new, "proposals-pending")
+    # Preparing again needs no other KeyPackages
+    count = await bob.publish(1)
+    alice.undo(new, None, prepared)
+    prepared = await alice.prepare(new, "<start/>", None, both)
+    assert await bob.publish(1) == count + 1
+    # A letter that is too large leaves nothing behind
+    await alice.fails("policy-violation", "set", alice.post_xml(new, "x" * 210000, both, "<start/>", prepared=prepared, url=True), new)
+    await alice.fails("item-not-found", "get", f"<history xmlns='{N}'/>", new)
+    r = Record((await alice.iq("set", alice.post_xml(new, "One", both, "<start/>", prepared=prepared), new))[0][0])
+    await alice.accepted(new, None, prepared)
+    assert r.epoch == 1 and (await bob.reads("One")).id == r.id
+    # Only members see the group, and only a device that joins by itself commits without a letter
+    await carol.fails("item-not-found", "get", f"<state xmlns='{M}'/>", new)
+    await bob.fails("item-not-found", "get", f"<state xmlns='{M}'/>", new + "/0123456789abcdef")
+    await bob.fails("feature-not-implemented", "set", f"<reset xmlns='{M}' group-id='{r.gid}'/>", new)
+    commit, key, epoch = bob.commit(new, 1)
+    await bob.fails("not-allowed", "set", commit, new)
+    # A commit of nothing but new keys is fine with a letter
+    post = lambda x, text, to, mls, epoch, change="": x.post_xml(new, text, to, change, prepared=(mls, key, r.gid, epoch))
+    await bob.fails("conflict", "set", post(bob, "Two", both, commit, 1), new, "stale-epoch")
+    await bob.fails("conflict", "set", post(bob, "Two", both, commit.replace("epoch='1'", "epoch='0'"), 2), new, "stale-epoch")
+    broken = re.sub("<handshake>.*</handshake>", "<handshake>AAAA</handshake>", commit)
+    await bob.fails("bad-request", "set", post(bob, "Two", both, broken, 2), new, "invalid-commit")
+    two = Record((await bob.iq("set", post(bob, "Two", both, commit, epoch), new))[0][0])
+    await bob.accepted(new, None, (commit,))
+    assert two.epoch == 2
+    # Alice hasn't seen it yet. Her letter is refused, and goes out with the next attempt.
+    x = await alice.post(new, "Three", both, at_once=True)
+    assert alice.repeated == "stale-epoch" and x.epoch == 2 and x.number == 3
+    # The proposals that Alice gets are not pending for Bob
+    add = f"<add jid='{carol.bare}' history='none'/>"
+    prepared = await alice.prepare(new, add)
+    await says(bob, new, "Four", (alice, bob), at_once=True)
+    assert bob.repeated is None
+    x = Record((await alice.iq("set", alice.post_xml(new, "Five", three, add, prepared=prepared), new))[0][0])
+    await alice.accepted(new, None, prepared)
+    assert (await carol.reads("Five")).id == x.id and x.epoch == 3
+    # A commit that adds somebody who isn't a recipient
+    prepared = await alice.prepare(new, f"<add jid='{frank.bare}' history='none'/>")
+    await alice.fails("conflict", "set", alice.post_xml(new, "x", three, prepared=prepared), new, "proposals-pending")
+    alice.undo(new, None, prepared)
+    # Side threads have a group of their own, which others can't see
+    s = side_id()
+    x = await alice.post(new, "Side", bare(alice, carol), "<start/>", s)
+    assert x.gid != r.gid and x.epoch == 1 and (await carol.reads("Side")).side == s
+    await bob.fails("item-not-found", "get", f"<state xmlns='{M}'/>", f"{new}/{s}")
+    # A device that has lost its state joins again
+    carol.m("forget", conv=new)
+    await says(carol, new, "Six", all_, alice, bob)
+
+
+async def test_large_groups(who, _):
+    """Many devices: the proposals, the Welcome and the commit go by HTTP"""
+    alice, bob, carol, dave = all_ = await people(who, "a.test", "b.test", "a.test", "b.test")
+    small, _ = await alice.start("Few", bob, carol, dave)
+    more = [await Mail(x.bare, f"r{i}").setup(False, 3) for i in range(19) for x in all_]
+    topic, r = await alice.start("Hello", bob, carol, dave)
+    assert len(alice.m("members", conv=topic)["list"]) == 80
+    for x in (bob, more[0], more[1], more[75]):
+        assert (await x.reads("Hello")).id == r.id and x.epoch(topic) == 1
+    await says(more[3], topic, "Hi", all_, alice, bob, more[20])
+    # All of them are added to a running topic, so the entry contains the proposals
+    await says(alice, small, "Many", all_, more[0], more[1], more[75])
+    commit, welcome = (await bob.reads("Many")).group
+    assert commit.tag == T + "commit-file" and welcome.tag == TM + "welcome"
+    assert bob.epoch(small) == more[75].epoch(small) == 2
+
+
+async def test_late_lost_letters(who, _):
+    """The service was restored from an older backup and lacks letters"""
+    alice, bob, carol = all_ = await people(who, "a.test", "b.test", "a.test")
+    topic, first = await alice.start("One", bob)
+    two = await says(bob, topic, "Two", (alice, bob), alice)
+    three = await says(alice, topic, "Three", (alice, bob), bob)
+    for x in (first, two):
+        await alice.iq("set", f"<lose xmlns='urn:test:mail' entry='{topic.split('@')[0]}/{bin_(x.id).hex()}'/>", "mail.a.test")
+    assert [x.text for x in await bob.history(topic)] == ["Three"]
+    await says(alice, topic, "Welcome", all_, carol, bob, change=f"<add jid='{carol.bare}' history='all'/>")
+    assert [m.get("entry") for m in alice.posted.find(T + "history-missing")] == [two.id, first.id]
+    await alice.hand_over(topic, [first, two, three], carol)
+    await carol.reads("Three")
+    # Carol's request says that the letter itself is missing
+    await carol.iq("set", f"<wanted xmlns='{N}'><missing entry='{two.id}'/><missing entry='{three.id}'/></wanted>", topic)
+    w = (await bob.wait(lambda m: m.find(T + "wanted") is not None, "request")).find(T + "wanted")
+    assert [(m.get("entry"), m.get("letter")) for m in w] == [(two.id, "missing"), (three.id, None)]
+    supply = lambda *e: f"<supply xmlns='{N}'>{''.join(e)}</supply>"
+    await bob.start("Other", carol, service="mail.b.test")
+    await alice.fails("not-acceptable", "set", supply((await carol.reads("Other")).xml()), topic)
+    one, two_ = bob.threads[topic, None][:2]
+    await bob.iq("set", supply(two_.xml(), one.xml()), topic)
+    assert (await carol.reads("Two")).id == two.id and (await carol.reads("One")).id == first.id
+    assert [x.text for x in await carol.history(topic)] == ["Welcome", "Three", "Two", "One"]
+
+
+async def test_late_quiet(who, _):
+    """A topic that is quiet for long has no MLS group any more, but goes on"""
+    alice, bob = both = await people(who, "b.test", "a.test")
+    topic, first = await alice.start("One", bob, service="mail.b.test")
+    await bob.reads("One")
+    # Its end ends the group, too
+    await says(alice, topic, "Done", both, bob, change="<end/>")
+    await asyncio.sleep(2.2)
+    await alice.run_tasks("mail.b.test")
+    await bob.fails("item-not-found", "get", f"<state xmlns='{M}'/>", topic)
+    r = await says(bob, topic, "Again", both, alice, change="<reopen/>")
+    assert r.gid != first.gid and r.epoch == 1 and r.number == 3
+    assert alice.group_id(topic) == r.gid
+
+
+async def test_late_deleted(who, _):
+    """A deleted topic stays deleted, and nobody can take its address"""
+    alice, bob, carol = all_ = await people(who, "c.test", "c.test", "c.test")
+    topic, first = await alice.start("One", bob, service="mail.xmpp.c.test")
+    s = side_id()
+    await alice.post(topic, "Side", bare(alice, bob), "<start/>", s)
+    r = await says(bob, topic, "Two", all_, alice, carol, change=f"<add jid='{carol.bare}' history='all'/>")
+    await bob.fetch()
+    await bob.hand_over(topic, [bob.threads[topic, None][0]], carol)
+    assert (await carol.reads("One")).id == first.id
+    await become_unknown(topic, alice)
+    await alice.fails("item-not-found", "set", alice.post_xml(topic, "x", r.members), topic)
+    await alice.fails("item-not-found", "set", alice.prepare_xml(topic), topic)
+    for xml in (alice.post_xml(topic, "x", r.members, "<start/>"), alice.prepare_xml(topic, "<start/>", None, r.members)):
+        await alice.fails("conflict", "set", xml, topic, "address-taken")
+    topic, r = await alice.start("Three", bob, carol, service="mail.xmpp.c.test")
+    await carol.reads("Three")
+
+
+async def test_late_signing_keys(who, _):
+    """A new key of the service. Records under the earlier one can still be checked."""
+    alice, bob = await people(who, "b.test", "b.test")
+    _, first = await alice.start("One", bob, service="mail.b.test")
+    old = (await alice.service_keys("mail.b.test"))[0].get("id")
+    await asyncio.sleep(2.2)
+    await alice.run_tasks("mail.b.test")
+    await alice.start("Two", bob, service="mail.b.test")
+    k = await alice.service_keys("mail.b.test")
+    assert k[1].get("id") == old and k[0].get("until") is None and k[1].get("until")
+    Mail.services.clear()
+    await bob.reads("One"), await bob.reads("Two")
 
 
 # Files
@@ -457,180 +661,6 @@ async def test_files(who, _):
     assert h[0].text == text and h[0].data_el.get("url").startswith("https://mail.a.test:5281/mail-topics/")
 
 
-# Bringing back what was deleted
-
-async def test_late_revival(who, _):
-    """Requirements, situation 4"""
-    all_ = alice, bob, carol, dave, erin = await people(who, "a.test", "b.test", "a.test", "a.test", "b.test")
-    four = all_[:4]
-    topic, first = await alice.start("One", bob, carol, dave)
-    await says(bob, topic, "Two", four)
-    s = side_id()
-    await bob.post(topic, "Side", bare(bob, carol, dave), "<start/>", s)
-    before_removal = await alice.post(topic, "Three", bare(*four))
-    for x in (alice, bob, carol, dave):
-        await x.reads("Three"), await x.fetch()
-    await bob.reads("Side"), await carol.reads("Side")
-    last = await alice.post(topic, "Dave is out", bare(alice, bob, carol), f"<remove jid='{dave.bare}'/>")
-    await bob.reads("Dave is out"), await carol.reads("Dave is out")
-    await dave.until(lambda r: r.change == "remove")
-    side_last = await bob.until(lambda r: r.side == s and r.change == "left", known=True)
-    await become_unknown(topic, alice)
-
-    restore = lambda e: f"<restore xmlns='{NH}'>{e}</restore>"
-    # Dave has a genuine record in which he is a member, but it isn't the last one
-    await dave.fails("conflict", "set", restore(before_removal.xml()), topic, "outdated")
-    await dave.fails("item-not-found", "set", restore(last.xml()), topic)
-    # A record that the service has not signed
-    forged = Record(ET.fromstring(last.xml()))
-    forged.raw = forged.raw.replace(b"alice", b"mallo")
-    await bob.fails("not-acceptable", "set", restore(forged.xml(data=False)), topic, "unverifiable")
-    forged.signature = harness.crypto("sign", name=alice.bare, data=b64(forged.raw))["signature"]
-    await bob.fails("not-acceptable", "set", restore(forged.xml(data=False)), topic, "unverifiable")
-    await bob.fails("bad-request", "set", restore(last.xml()), "q7m2x9k4t8v3w6z1c5b0@mail.a.test")
-    await alice.fails("conflict", "set", alice.post_xml(topic, "x", [alice.bare], "<start/>"), topic, "address-taken")
-
-    await bob.iq("set", restore(last.xml(data=False)), topic)
-    await carol.iq("set", restore(last.xml(data=False)), topic)  # somebody else was faster
-    three = alice, bob, carol
-    r = await says(bob, topic, "Again?", three, alice, carol, change="<reopen/>")
-    assert r.previous == last.id and r.number == last.number + 1 and r.part == first.part and r.owner == alice.bare
-    # Erin gets everything, for which Bob supplies the letters
-    r = await says(bob, topic, "Erin", (*three, erin), erin, change=f"<add jid='{erin.bare}' history='all'/>")
-    await bob.fetch()
-    old = [x for x in bob.threads[topic, None] if x.number <= last.number][::-1]
-    # Erin asks for them. The server has only the record of the last one, and passes on what it doesn't know at all.
-    await erin.iq("set", f"<wanted xmlns='{N}'>{''.join(f"<missing entry='{x.id}'/>" for x in old)}</wanted>", topic)
-    w = await bob.wait(lambda m: m.find(T + "wanted") is not None, "request for letters")
-    assert [m.get("entry") for m in w.find(T + "wanted")] == [x.id for x in old] and w.find(T + "wanted").get("jid") == erin.bare
-    try:
-        await bob.reseal(topic, old, erin)
-        raise AssertionError("letters should be missing")
-    except Error as e:
-        assert e.app == "history-missing" and [m.get("entry") for m in e.element.find(T + "history-missing")] == [x.id for x in old]
-    supply = lambda *e: f"<supply xmlns='{N}'>{''.join(e)}</supply>"
-    await bob.fails("not-acceptable", "set", supply(old[2].xml()), topic)  # only from the latest to the earliest
-    false = old[1].xml(signature=False).replace(b64(old[1].raw), b64(old[1].raw.replace(b"alice", b"mallo")))
-    await bob.fails("not-acceptable", "set", supply(old[0].xml(), false), topic)
-    wrong = old[1].xml().replace(old[1].data(), old[2].data())
-    await bob.fails("bad-request", "set", supply(wrong), topic)
-    await bob.iq("set", supply(*(x.xml() for x in old)), topic)
-    await bob.reseal(topic, [bob.threads[topic, None][last.number], *old], erin)
-    for t in ("One", "Two", "Three", "Dave is out"):
-        await erin.reads(t)
-    h = await erin.history(topic)
-    assert [x.text for x in h] == ["Erin", "Again?", "Dave is out", "Three", "Two", "One"] and h[-1].previous is None, [(x.number, x.text) for x in h]
-    # The side thread comes back by itself. Carol has left in the meantime.
-    await carol.fails("item-not-found", "get", f"<history xmlns='{N}' side='{s}'/>", topic)
-    await carol.leave(topic)
-    await alice.until(lambda r: r.change == "left" and r.author == carol.bare)
-    await alice.fails("item-not-found", "set", restore(side_last.xml()), topic)
-    await bob.iq("set", restore(side_last.xml()), topic)
-    r = await bob.until(lambda r: r.side == s and r.number == side_last.number + 1)
-    assert r.change == "left" and r.members == [bob.bare] and r.previous == side_last.id
-
-
-async def test_late_continue(who, _):
-    """The old service has lost everything, or doesn't exist any more"""
-    all_ = alice, bob, carol, frank = await people(who, "a.test", "b.test", "a.test", "c.test")
-    old, first = await alice.start("One", bob, carol)
-    await says(alice, old, "Frank", all_, change=f"<add jid='{frank.bare}' history='none'/>")
-    await says(alice, old, "Three", all_)
-    four = await says(carol, old, "Four", all_, alice, frank)
-    last = await says(alice, old, "Five", all_, carol)
-    await bob.reads("Four")
-    new = "".join(secrets.choice("abcdefghij") for _ in range(20)) + "@mail.b.test"
-    # Bob continues from "Four", which is the last one that he has
-    continues = lambda old, entry, xml: f"<continues xmlns='{NH}' topic='{old}' entry='{entry}'>{xml}</continues>"
-    post = lambda to, xml: bob.post_xml(new, "Going on", to, "<start/>", extra=continues(old, four.id, xml))
-    await bob.fails("bad-request", "set", post(bare(*all_), ""), new)
-    await bob.fails("bad-request", "set", post(bare(*all_), first.xml(data=False)), new)
-    await bob.fails("bad-request", "set", post(bare(bob, alice, carol, frank), four.xml(data=False)), new)
-    await bob.fails("bad-request", "set", post(bare(*all_), four.xml(data=False, signature=False)), new)
-    await bob.fails("bad-request", "set", bob.post_xml(new, "x", bare(*all_), extra=continues(old, four.id, four.xml(data=False))), new)
-    r = await bob.post(new, "Going on", bare(*all_), "<start/>", extra=continues(old, four.id, four.xml(data=False)))
-    c = r.doc[1]
-    assert r.doc[0].tag == T + "start" and c.tag == TH + "continues" and c.get("topic") == old and c.get("entry") == four.id and len(c) == 0
-    assert r.previous is None and r.number == 1 and r.owner == alice.bare and r.since == {frank.bare: four.since[frank.bare]}
-    for x in (alice, carol, frank):
-        await x.reads("Going on")
-    # Everybody can get the old record with its signature
-    from_four = f"from='{four.id}'"
-    for x in (alice, frank):
-        assert [y.id for y in await x.history(new)] == [r.id]
-        h = await x.history(new, from_four)
-        assert [y.id for y in h] == [four.id] and h[0].signature == four.signature and h[0].topic == old
-    # Alice has more, and objects
-    o = await alice.post(new, "", bare(*all_), f"<objection xmlns='{NH}' entry='{last.id}'/>")
-    assert o.changes[0].tag == TH + "objection" and o.changes[0].get("entry") == last.id
-    await alice.fetch()
-    three, last = alice.threads[old, None][2], alice.threads[old, None][4]
-    supply = lambda *e: f"<supply xmlns='{N}'>{''.join(e)}</supply>"
-    await alice.fails("not-acceptable", "set", supply(alice.threads[old, None][1].xml()), new)
-    await alice.iq("set", supply(last.xml()), new)
-    h = await bob.history(new, f"from='{last.id}'")
-    assert [x.id for x in h] == [last.id, four.id] and h[0].signature == last.signature
-    await alice.reseal(new, [alice.threads[old, None][4]], bob)
-    x = await bob.until(lambda r: r.under == new and r.text == "Five")
-    assert x.topic == old
-    # The letter for a record that the server had without it
-    try:
-        await alice.reseal(new, [alice.threads[old, None][3]], bob)
-        raise AssertionError("letter should be missing")
-    except Error as e:
-        assert e.app == "history-missing"
-    await alice.iq("set", supply(alice.threads[old, None][3].xml(), three.xml()), new)
-    await alice.reseal(new, [alice.threads[old, None][3], three], bob)
-    # Frank still can't see what came before him
-    assert [x.id for x in await frank.history(new, from_four)] == [four.id, three.id]
-    await alice.iq("set", supply(alice.threads[old, None][1].xml(), alice.threads[old, None][0].xml()), new)
-    ids = [x.id for x in await frank.history(new, from_four)]
-    assert alice.threads[old, None][1].id == ids[-1] and first.id not in ids
-    # Whoever has left the old topic isn't bothered by a continuation
-    await carol.leave(new)
-    await alice.until(lambda r: r.under == new and r.change == "left")
-    again = "".join(secrets.choice("abcdefghij") for _ in range(20)) + "@mail.b.test"
-    now = (await alice.history(new, "max='1'"))[0]
-    await alice.fails("forbidden", "set", alice.post_xml(again, "x", now.members, "<start/>", extra=continues(new, now.id, now.xml())), again)  # not a user of b.test
-    await bob.post(again, "Third home", bare(*all_), "<start/>", extra=continues(new, r.id, r.xml(data=False)))
-    x = await alice.until(lambda x: x.under == again and x.change == "left")
-    assert x.author is None and carol.bare not in x.members
-
-
-async def test_late_without_history(who, _):
-    """mail.xmpp.c.test offers Mail Topics only"""
-    alice, bob, carol = all_ = await people(who, "c.test", "c.test", "c.test")
-    d = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", "mail.xmpp.c.test"))[0]
-    features = [f.get("var") for f in d]
-    assert N in features and NH not in features
-    topic, first = await alice.start("One", bob, service="mail.xmpp.c.test")
-    await bob.reads("One")
-    three, two = bare(*all_), bare(alice, bob)
-    await alice.fails("feature-not-implemented", "set", alice.post_xml(topic, "x", two, f"<objection xmlns='{NH}' entry='{first.id}'/>"), topic)
-    new = "abcdefghij0123456789@mail.xmpp.c.test"
-    extra = f"<continues xmlns='{NH}' topic='{topic}' entry='{first.id}'>{first.xml(data=False)}</continues>"
-    await bob.fails("feature-not-implemented", "set", bob.post_xml(new, "x", two, "<start/>", extra=extra), new)
-    # Earlier letters of a running topic belong to the base
-    r = await says(bob, topic, "Two", all_, alice, carol, change=f"<add jid='{carol.bare}' history='all'/>")
-    assert r.number == 2 and r.since == {}
-    await bob.fetch()
-    await bob.reseal(topic, [bob.threads[topic, None][0]], carol)
-    assert (await carol.reads("One")).id == first.id
-    assert [x.text for x in await carol.history(topic)] == ["Two", "One"]
-    # Supplying what the server has changes nothing, and nothing else is accepted
-    supply = lambda e: f"<supply xmlns='{N}'>{e.xml()}</supply>"
-    _, other = await bob.start("Other", service="mail.xmpp.c.test")
-    await bob.iq("set", supply(first), topic)
-    await bob.fails("not-acceptable", "set", supply(other), topic)
-    # A deleted topic stays deleted, and nobody can take its address
-    await become_unknown(topic, alice)
-    await alice.fails("service-unavailable", "set", f"<restore xmlns='{NH}'>{r.xml(data=False)}</restore>", topic)
-    await alice.fails("item-not-found", "set", alice.post_xml(topic, "x", three), topic)
-    await alice.fails("conflict", "set", alice.post_xml(topic, "x", three, "<start/>"), topic, "address-taken")
-    topic, r = await alice.start("Three", bob, carol, service="mail.xmpp.c.test")
-    await carol.reads("Three")
-
-
 # The mailbox and the backup
 
 async def test_late_backup(who, _):
@@ -658,14 +688,26 @@ async def test_late_backup(who, _):
     # The backup asks for what is missing
     r3 = await says(alice, topic, "Three", (alice, bob), bob)
     k = (await bob.topic(topic, "keep='yes'"))[0]
-    assert [m.get("entry") for m in k] == [r2.id] and 0 < int(k.get("backup-used")) < 5000
+    assert [m.get("entry") for m in k.findall(T + "missing")] == [r2.id] and not k.findall(T + "missing-key") and 0 < int(k.get("backup-used")) < 5000
     mine = bob.threads[topic, None]
     store = lambda *e, t=topic: f"<store xmlns='{N}' topic='{t}'>{''.join(e)}</store>"
-    await bob.fails("not-allowed", "set", store(mine[1].xml(mine[1].key), t="x@mail.a.test"))
-    await bob.iq("set", store(mine[1].xml(mine[1].key), mine[0].xml(mine[0].key)))
+    key = lambda r: bob.key_xml(topic, None, r.gid, r.epoch, bob.keys[r.gid, r.epoch], f" mail-key='{bob.mail_keys[bob.bare][0]}'")
+    await bob.fails("not-allowed", "set", store(mine[1].xml(key(mine[1])), t="x@mail.a.test"))
+    await bob.fails("bad-request", "set", store(mine[1].xml(key(mine[1]).replace("epoch='1'", "epoch='2'"))))
+    await bob.iq("set", store(mine[1].xml(key(mine[1])), mine[0].xml()))
     k = (await bob.topic(topic, "keep='yes'"))[0]
     assert len(k) == 0
     used = int(k.get("backup-used"))
+    # A letter whose key nobody has stored is no backup
+    bob.stores_keys = False
+    keyless, r = await alice.start("Keyless", bob)
+    await bob.reads("Keyless")
+    k = (await bob.topic(keyless, "keep='yes'"))[0]
+    assert [(m.tag, m.get("group-id"), m.get("epoch")) for m in k] == [(T + "missing-key", r.gid, "1")]
+    bob.stores_keys = True
+    await bob.store_key(keyless, None, r.gid, 1, bob.keys[r.gid, 1])
+    assert len((await bob.topic(keyless, "keep='yes'"))[0]) == 0
+    await bob.topic(keyless, "keep='no'")
     await says(alice, topic, "Four", (alice, bob), bob)
     s = (await bob.iq("get", f"<storage xmlns='{N}'/>"))[0]
     assert int(s.get("backup-used")) > used and s.get("backup-limit") == "60000"
@@ -676,7 +718,7 @@ async def test_late_backup(who, _):
     await phone.fetch()
     everything = [*phone.threads[topic, None], *phone.entries.get((topic, None), [])]
     assert sorted(r.text for r in everything) == ["Four", "One", "Three", "Two"]
-    assert [t.get("keep") for t in phone.items if t.tag == T + "topic"] == ["yes"]
+    assert [t.get("keep") for t in phone.items if t.tag == T + "topic" and t.get("jid") == topic] == ["yes"]
 
     # What doesn't fit any more
     await says(alice, topic, "x" * 50000, (alice, bob), bob, url=True)
@@ -684,7 +726,7 @@ async def test_late_backup(who, _):
     assert [t.get("keep") for t in bob.items if t.tag == T + "topic"][-1] == "partial"
     e = await bob.fails("resource-constraint", "set", f"<topic xmlns='{N}' jid='{topic}' keep='yes'/>", app="backup-full")
     f = e.element.find(T + "backup-full")
-    assert f.get("limit") == "60000" and int(f.get("needed")) > 50000 and 0 < int(f.get("used")) < 10000
+    assert f.get("limit") == "60000" and int(f.get("needed")) > 50000 and 0 < int(f.get("used")) < 20000
     await says(alice, topic, "Small", (alice, bob), bob)
     await bob.fetch()
     await asyncio.sleep(2.2)
@@ -740,6 +782,7 @@ async def test_strangers(who, _):
     # Topics started by somebody whom the user has blocked
     await bob.iq("set", f"<block xmlns='urn:xmpp:blocking'><item jid='{carol.bare}'/></block>")
     topic, _ = await carol.start("Buy this", bob)
+    assert carol.refused == [bob.bare]
     r = await carol.until(lambda r: r.change == "left")
     assert bob.bare not in r.members and r.author is None
     # In a topic of somebody else, their letters arrive, because a departure could go unnoticed otherwise
@@ -773,8 +816,7 @@ async def test_access_lost(who, _):
     await send(bob, bob.bare, bob.bare)
     await send(carol, carol.bare, "c.test")
     assert not any(i.tag == T + "access-lost" for i in alice.items)
-    new = harness.crypto("key", name=bob.bare + " new", jid=bob.bare)
-    xml = f"<keys xmlns='{N}' replace='lost'><certificate>{new['certificate']}</certificate></keys>"
+    xml = bob.mail_key_xml(secrets.token_hex(16), " replace='lost'")
     await bob.iq("set", xml)
     await bob.iq("set", xml)
     for _ in range(80):
@@ -786,38 +828,10 @@ async def test_access_lost(who, _):
     await dave.fetch()
     assert not any(i.tag == T + "access-lost" for i in dave.items), "was taken from the list"
     # One a day at most
-    new = harness.crypto("key", name=bob.bare + " newer", jid=bob.bare)
-    await bob.iq("set", f"<keys xmlns='{N}' replace='lost'><certificate>{new['certificate']}</certificate></keys>")
+    await bob.iq("set", bob.mail_key_xml(secrets.token_hex(16), " replace='lost'"))
     await asyncio.sleep(1)
     await alice.fetch()
     assert len([i for i in alice.items if i.tag == T + "access-lost"]) == 1
-
-
-async def test_directory(who, _):
-    erin, = await people(who, "a.test")
-    ask = lambda service: erin.iq("get", f"<service-keys xmlns='{NH}' service='{service}' directory='keys.b.test'/>")
-    directory = await erin.service_certificate("keys.b.test")
-    expected = await erin.service_certificate("mail.a.test")
-
-    async def history(service):
-        r = (await ask(service))[0]
-        harness.crypto("verify", certificate=directory, data=r.text, signature=r.get("signature"))
-        d = ET.fromstring(bin_(r.text))
-        assert d.tag == TH + "service-history" and d.get("service") == service and d.get("stamp")
-        return d
-    for _ in range(100):  # mail.a.test registers after its start; the reply is kept for a day, so ask the directory itself
-        r = (await erin.iq("get", f"<service-keys xmlns='{NH}' service='mail.a.test'/>", "keys.b.test"))[0]
-        if len(ET.fromstring(bin_(r.text))):
-            break
-        await asyncio.sleep(0.2)
-    d = await history("mail.a.test")
-    assert len(d) == 1 and d[0].text == expected and d[0].get("first") <= d[0].get("last")
-    assert len(await history("mail.nowhere.test")) == 0
-    # Only a server can register, and only over an authenticated connection
-    await erin.fails("forbidden", "set", f"<register-service xmlns='{NH}'/>", "keys.b.test")
-    carol = await who("carol", "c.test").setup()
-    await carol.fails("not-authorized", "set", f"<send xmlns='urn:test:mail' to='keys.b.test'><register-service xmlns='{NH}'/></send>", "mail.xmpp.c.test")
-    assert len(await history("mail.xmpp.c.test")) == 0
 
 
 async def test_push(who, _):
@@ -849,7 +863,6 @@ async def test_late_deleted_account(who, servers):
     assert len(files("a.test")) == 2 and len(files("b.test")) == 1  # once for the topic, once for all accounts of a host
     dave = await who("dave", "b.test").setup()
     await dave.iq("set", f"<delete xmlns='urn:test:mail' username='{bob.user}'/>", "b.test")
-    await dave.fails("item-not-found", "get", f"<certificate xmlns='{N}'/>", bob.bare)
     assert not files("b.test")
     await alice.post(topic, "Two", bare(alice, bob))
     r = await alice.until(lambda r: r.change == "left")
@@ -862,6 +875,28 @@ async def test_late_deleted_account(who, servers):
 
 
 # Servers that are away
+
+async def test_restart_unreachable(who, servers):
+    """Somebody is added while their server is away"""
+    alice, bob, carol = all_ = await people(who, "a.test", "b.test", "a.test")
+    await bob.close()
+    servers["b.test"].stop()
+    topic, first = await alice.start("One", bob, carol)
+    assert alice.no_device == [bob.bare] and not alice.refused
+    await carol.reads("One")
+    await says(carol, topic, "Two", all_, alice, at_once=True)
+    servers["b.test"].start()
+    await bob.connect()
+    x = await bob.until(lambda x: x.number == 2, timeout=90)
+    assert x.text is None
+    # Now Bob's device can be added, and he asks for the key of what he has missed
+    r = await says(alice, topic, "Three", all_, bob, carol, at_once=True)
+    assert alice.repeated == "proposals-pending" and r.epoch == 2
+    await bob.iq("set", f"<wanted xmlns='{N}'><missing entry='{first.id}'/></wanted>", topic)
+    await carol.wait(lambda m: m.find(T + "wanted") is not None, "request")
+    await carol.hand_over(topic, [x], bob)
+    assert (await bob.reads("One")).id == first.id and (await bob.reads("Two")).id == x.id
+
 
 async def test_restart(who, servers):
     alice, bob, carol = await people(who, "a.test", "b.test", "a.test")
