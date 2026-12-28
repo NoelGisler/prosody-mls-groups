@@ -104,7 +104,7 @@ python3 mail_run.py --native ../../xmpp_mls.so
 
 `--push` adds the scenario for push notifications, which needs Prosody 13. `--prosody 'command'`, `--storage internal` and names of scenarios work as in the other tests.
 
-Results on x86 with this version (27 scenarios, of which only `push` needs Prosody 13):
+Results on x86 with this version (28 scenarios, of which only `push` needs Prosody 13). `recovery_code` is new and ran, together with all others, on Prosody 13.0 with SQLite and `--push`. The results below are from before it was added:
 
 - Prosody 0.12.4 with SQLite: the 26 without push
 - Prosody 0.12.4 with internal storage and nearly everything sent over HTTP (`mail_inline_limit = 200`, `mls_inline_limit = 200`): the 26 without push

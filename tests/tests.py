@@ -2,7 +2,7 @@
 import asyncio, base64, hashlib, os, secrets
 import harness, datetime
 import xml.etree.ElementTree as ET
-from harness import channel_of, C, G, M, MAM, SID, HINTS, Device, Error, b64
+from harness import channel_of, C, GC, RC, G, M, MAM, SID, HINTS, Device, Error, b64
 
 SERVICE = "groups.a.test"
 
@@ -1368,9 +1368,9 @@ async def news_of(client, group, what, session, timeout=15):
 async def test_calls(who, _):
     """Start, join from another server, decline, limits, leave, end"""
     alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "b.test").setup()
-    bob2 = await who("bob", "b.test", "laptop").setup(first=False)
-    g = await group_of(alice, bob, carol)
-    assert C in [f.get("var") for f in (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", channel_of(g))).iter("{http://jabber.org/protocol/disco#info}feature")]
+    bob2, dave = await who("bob", "b.test", "laptop").setup(first=False), await who("dave", "a.test").setup()
+    g = await group_of(alice, bob, carol, dave)
+    assert GC in [f.get("var") for f in (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", channel_of(g))).iter("{http://jabber.org/protocol/disco#info}feature")]
     assert (await bob.iq("get", f"<call xmlns='{C}'/>", channel_of(g)))[0].get("id") is None
     before = int((await alice.state(g)).get("seq"))
     version = (await alice.state(g)).get("version")
@@ -1399,8 +1399,8 @@ async def test_calls(who, _):
     # Bob declines on one device, only his own devices learn of it
     await bob.iq("set", f"<decline xmlns='{C}' call='{call}'/>", channel_of(g))
     for d in (bob, bob2):
-        await d.wait(lambda m: m.find(f"{{{C}}}declined[@call='{call}']") is not None, "decline")
-    assert not any(m.find(f"{{{C}}}declined") is not None for m in alice.inbox + carol.inbox)
+        await d.wait(lambda m: m.find(f"{{{GC}}}declined[@call='{call}']") is not None, "decline")
+    assert not any(m.find(f"{{{GC}}}declined") is not None for m in alice.inbox + carol.inbox)
 
     # and joins with the other one after all
     b, r = await bob2.join_call(g, attr=f" call='{call}'")
@@ -1411,7 +1411,21 @@ async def test_calls(who, _):
     await carol.fails("conflict", "set", f"<join xmlns='{C}' device='{carol.id}' session='{b}'/>", channel_of(g))
     await carol.fails("item-not-found", "set", f"<leave xmlns='{C}' call='{call}' session='{b}'/>", channel_of(g))
     c, _r = await carol.join_call(g)
-    await bob.fails("resource-constraint", "set", f"<join xmlns='{C}' device='{bob.id}' session='{'3' * 32}'/>", channel_of(g))
+    await dave.fails("resource-constraint", "set", f"<join xmlns='{C}' device='{dave.id}' session='{'3' * 32}'/>", channel_of(g))
+    # One device of each account. A move works in a full call, and takes one message.
+    e = await bob.fails("conflict", "set", f"<join xmlns='{C}' device='{bob.id}' session='{'3' * 32}'/>", channel_of(g), "joined-elsewhere")
+    assert e.element.find(f"{{{C}}}joined-elsewhere") is not None
+    moved, r = await bob.join_call(g, attr=f" call='{call}' move='true'")
+    assert set(in_call(r)) == {a, c, moved}
+    m = await alice.wait(lambda m: m.find(f"{{{C}}}participants/{{{C}}}participant[@session='{moved}']") is not None, "move")
+    assert m.find(f"{{{C}}}participants/{{{C}}}left").get("session") == b
+    await harness.livekit.asked("RemoveParticipant", room=call, identity=b)
+    await bob2.fails("conflict", "set", f"<join xmlns='{C}' device='{bob2.id}' session='{b}' call='{call}'/>", channel_of(g), "joined-elsewhere")
+    # The same device with a new session needs no 'move'
+    again, _ = await bob.join_call(g)
+    b, r = await bob2.join_call(g, attr=" move='1'")
+    assert set(in_call(r)) == {a, b, c}
+    await harness.livekit.asked("RemoveParticipant", room=call, identity=again)
 
     # Carol does not renew and is dropped, the others do
     async def renew():
@@ -1431,7 +1445,7 @@ async def test_calls(who, _):
     # The call ends with the last participant
     await bob2.iq("set", f"<leave xmlns='{C}' call='{call}' session='{b}'/>", channel_of(g))
     await news_of(alice, g, "left", b)
-    await bob.fails("forbidden", "set", f"<end xmlns='{C}' call='{call}'/>", channel_of(g))
+    await bob.fails("forbidden", "set", f"<end xmlns='{GC}' call='{call}'/>", channel_of(g))
     await alice.iq("set", f"<leave xmlns='{C}' call='{call}' session='{a}'/>", channel_of(g))
     for d in (alice, bob):
         e, m = await d.entry(g, lambda e, m: m.find(f"{{{C}}}ended") is not None, "end of the call")
@@ -1443,8 +1457,8 @@ async def test_calls(who, _):
     b, r = await bob.join_call(g)
     call2 = r.find("{*}call").get("id")
     assert call2 != call
-    await alice.fails("item-not-found", "set", f"<end xmlns='{C}' call='{call}'/>", channel_of(g))
-    await alice.iq("set", f"<end xmlns='{C}' call='{call2}'/>", channel_of(g))
+    await alice.fails("item-not-found", "set", f"<end xmlns='{GC}' call='{call}'/>", channel_of(g))
+    await alice.iq("set", f"<end xmlns='{GC}' call='{call2}'/>", channel_of(g))
     e, m = await bob.entry(g, lambda e, m: m.find(f"{{{C}}}ended[@call='{call2}']") is not None, "end")
     assert e.get("actor") == alice.bare
     await bob.fails("item-not-found", "set", f"<join xmlns='{C}' device='{bob.id}' session='{b}' call='{call2}'/>", channel_of(g))
@@ -1629,10 +1643,418 @@ async def test_restart_calls(who, servers):
     await left
 
 
+# One-on-one calls. The host is always a.test.
+
+ago = lambda t: (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(t)).total_seconds()
+
+
+class Call:
+    """What one device sees of the call with another account"""
+
+    def __init__(self, device, other, host):
+        self.d, self.other, self.host, self.session, self.id = device, other.bare, host.bare, None, None
+
+    def xml(self, name, **attr):
+        return f"<{name} xmlns='{C}' with='{self.other}'" + "".join(f" {k}='{v}'" for k, v in attr.items()) + "/>"
+
+    def join_xml(self, session, **attr):
+        return self.xml("join", device=self.d.id, session=session, **attr)
+
+    async def join(self, session=None, **attr):
+        session = session or secrets.token_hex(16)
+        r = (await self.d.iq("set", self.join_xml(session, **attr), self.host))[0]
+        assert (r.get("session"), r.get("with")) == (session, self.other)
+        self.session, self.id = session, r.find("{*}call").get("id")
+        return r
+
+    async def renew(self):
+        return await self.join(self.session, call=self.id)
+
+    async def ask(self, name, **attr):
+        await self.d.iq("set", self.xml(name, call=self.id, **attr), self.host)
+
+    async def current(self):
+        r = (await self.d.iq("get", self.xml("call"), self.host))[0]
+        assert r.get("with") == self.other
+        return r
+
+    async def told(self, name, test=lambda x: True, timeout=15):
+        """The next announcement of this kind"""
+        found = lambda m: next((x for x in m.findall(f"{{{C}}}{name}") if x.get("with") == self.other and test(x)), None)
+        m = await self.d.wait(lambda m: m.get("from") == self.host and found(m) is not None, f"<{name}/>", timeout)
+        assert m.get("type", "normal") == "normal" and m.get("to") == self.d.bare
+        kept = name in ("started", "ended")
+        assert (m.find(f"{{{HINTS}}}store") is not None, m.find(f"{{{HINTS}}}no-store") is not None) == (kept, not kept)
+        return found(m)
+
+    async def quiet(self, name, seconds=1):
+        await asyncio.sleep(seconds)
+        assert not [m for m in self.d.inbox if m.find(f"{{{C}}}{name}") is not None], f"{self.d.full} was told <{name}/>"
+
+    def renewing(self):
+        async def run():
+            while True:
+                await asyncio.sleep(1)
+                await self.renew()
+        return asyncio.create_task(run())
+
+
+async def chat_of(a, b):
+    """Both have the other in their roster, and the chat has an MLS group with all their devices"""
+    await a.befriend(b)
+    await a.start(b.bare)
+    ep = await a.commit(b.bare)
+    await b.at_epoch(a.bare, ep)
+
+
+def is_ds(jid, other):
+    h = lambda j: hashlib.sha256(j.encode()).digest()
+    return h(jid) < h(other)
+
+
+def pair(who, ds):
+    """An account at a.test, which hosts the call, and one at b.test. 'ds' says whether the first also hosts the MLS group."""
+    for u in ("alice", "dave"):
+        for v in ("bob", "carol"):
+            a, b = who(u, "a.test"), who(v, "b.test")
+            if is_ds(a.bare, b.bare) == ds:
+                return a, b
+    raise AssertionError("no such pair of names")
+
+
+async def test_direct_calls(who, _):
+    """Call, ring, answer, move, address, hang up"""
+    alice, bob = pair(who, True)
+    await alice.setup(), await bob.setup()
+    # Hears of calls although it has not asked for anything and other devices have a higher priority
+    tablet = who(bob.user.split("-")[0], "b.test", "tablet")
+    await tablet.connect()
+    tablet.w.write(b"<presence><priority>-1</priority></presence>")
+    a, b, t = Call(alice, bob, alice), Call(bob, alice, alice), Call(tablet, alice, alice)
+    await alice.fails("item-not-found", "set", a.join_xml("1" * 32), alice.bare)  # no MLS group
+    await chat_of(alice, bob)
+    features = lambda r: {f.get("var") for f in r.iter("{http://jabber.org/protocol/disco#info}feature")}
+    info = "<query xmlns='http://jabber.org/protocol/disco#info'/>"
+    assert {C, C + "#host"} <= features(await bob.iq("get", info, alice.bare))
+    assert C in (f := features(await alice.iq("get", info, bob.bare))) and C + "#host" not in f
+    await alice.fails("service-unavailable", "set", a.join_xml("1" * 32), bob.bare)
+
+    # Requests that are wrong
+    eve = await who("carol" if bob.user.startswith("bob") else "bob", "b.test").setup()
+    await eve.fails("item-not-found", "set", Call(eve, bob, alice).join_xml("1" * 32), alice.bare)
+    await alice.fails("bad-request", "set", Call(alice, alice, alice).join_xml("1" * 32), alice.bare)
+    await alice.fails("bad-request", "set", f"<join xmlns='{C}' device='{alice.id}' session='{'1' * 32}'/>", alice.bare)
+    await alice.fails("bad-request", "set", a.join_xml("x"), alice.bare)
+    await alice.fails("bad-request", "set", a.join_xml("1" * 32, media="smell"), alice.bare)
+    await alice.fails("item-not-found", "set", a.join_xml("1" * 32, call="2" * 32), alice.bare)
+    await alice.fails("forbidden", "set", a.xml("join", device="0" * 32, session="1" * 32), alice.bare, "not-in-mls-group")
+    await bob.fails("forbidden", "set", b.xml("join", device=alice.id, session="1" * 32), alice.bare, "not-in-mls-group")
+    assert (await b.current()).get("id") is None
+
+    r = await a.join(media="video")
+    b.id = t.id = a.id
+    claims = harness.token_claims(r.find("{*}livekit").get("token"))
+    assert claims["sub"] == a.session and claims["video"]["room"] == a.id and claims["video"]["canPublish"] is True
+    assert alice.user not in str(claims) and bob.user not in str(claims)
+    assert (r.find("{*}stun").get("host"), r.find("{*}stun").get("port"), r.get("lease")) == ("turn.a.test", "3478", "4")
+    p = in_call(r)[a.session]
+    assert (p.get("jid"), p.get("device"), p.get("address")) == (alice.bare, alice.id, alice.full)
+    for x in (a, b, t):
+        s = await x.told("started")
+        assert (s.get("call"), s.get("actor"), s.get("media"), s.get("ring")) == (a.id, alice.bare, "video", "true") and ago(s.get("stamp")) < 4
+        assert (await x.told("participants"))[0].get("session") == a.session
+
+    # The first device that rings is announced to the caller's account only
+    await b.ask("ringing"), await b.ask("ringing")
+    assert (await a.told("ringing")).get("call") == a.id
+    await a.quiet("ringing", 0.5), await b.quiet("ringing", 0)
+    await alice.fails("not-allowed", "set", a.xml("decline", call=a.id), alice.bare)
+
+    b.id = None
+    await b.join(call=a.id)
+    await asyncio.sleep(0.2)
+    call = await a.current()
+    assert set(in_call(call)) == {a.session, b.session} and (call.get("id"), call.get("actor"), call.get("media")) == (a.id, alice.bare, "video")
+    for x in (a, t):
+        assert (await x.told("participants"))[0].get("address") == bob.full
+    await bob.fails("item-not-found", "set", b.xml("decline", call=a.id), alice.bare)
+    await bob.fails("item-not-found", "set", b.xml("leave", call=a.id, session=a.session), alice.bare)
+    tasks = [a.renewing(), b.renewing()]
+    await asyncio.sleep(7)  # longer than it may ring, and than a lease
+
+    # Bob's laptop takes over
+    laptop = await who(bob.user.split("-")[0], "b.test", "laptop").setup(first=False)
+    await alice.wait(lambda m: m.find(f"{{{M}}}proposals") is not None, "proposal")
+    ep = await alice.commit(bob.bare)
+    await laptop.at_epoch(alice.bare, ep)
+    l = Call(laptop, alice, alice)
+    await laptop.fails("conflict", "set", l.join_xml("3" * 32), alice.bare, "joined-elsewhere")
+    tasks.pop().cancel()
+    await l.join(call=a.id, move="true")
+    tasks.append(l.renewing())
+    m = await a.told("participants")
+    assert [(x.tag.split("}")[1], x.get("session")) for x in m] == [("participant", l.session), ("left", b.session)]
+    await harness.livekit.asked("RemoveParticipant", room=a.id, identity=b.session)
+    await bob.fails("conflict", "set", b.join_xml(b.session, call=a.id), alice.bare, "joined-elsewhere")
+
+    # Alice comes back with another resource
+    tasks.pop(0).cancel()
+    await alice.close()
+    alice.resource, alice.full = "other", f"{alice.bare}/other"
+    await alice.connect()
+    await alice.returns()
+    await a.renew()
+    tasks.append(a.renewing())
+    p = (await l.told("participants", lambda x: x[0].get("jid") == alice.bare))[0]
+    assert (p.get("session"), p.get("address")) == (a.session, alice.full)
+
+    # Any device of an account can end its session, and the call ends for both
+    await bob.iq("set", b.xml("leave", call=a.id, session=l.session), alice.bare)
+    for x in (a, b, t):
+        e = await x.told("ended")
+        assert (e.get("call"), e.get("actor"), e.get("media"), e.get("reason")) == (a.id, alice.bare, "video", None) and 7 <= int(e.get("duration")) < 40
+    for x in tasks:
+        x.cancel()
+    await harness.livekit.asked("DeleteRoom", room=a.id)
+    assert (await a.current()).get("id") is None
+    # The archives of both have the start and the end, and nothing else
+    for d in (alice, bob):
+        kept = [x.tag.split("}")[1] for m in await d.archive() for x in m if x.tag.startswith(f"{{{C}}}")]
+        assert kept == ["started", "ended"], kept
+
+
+async def test_direct_calls_end(who, _):
+    """Declined, cancelled, missed, lost, and two who call at once. The other server hosts the MLS group."""
+    alice, bob = pair(who, False)
+    await alice.setup(), await bob.setup()
+    await chat_of(alice, bob)
+    a, b = Call(alice, bob, alice), Call(bob, alice, alice)
+
+    async def ended(actor, reason, answered=False, media="audio"):
+        for x in (a, b):
+            e = await x.told("ended")
+            assert (e.get("actor"), e.get("reason"), e.get("media"), e.get("duration") is not None) == (actor.bare, reason, media, answered), ET.tostring(e)
+            assert ago(e.get("stamp")) < 4
+
+    await a.join()
+    b.id = (await b.told("started")).get("call")
+    await b.ask("decline")
+    await ended(alice, "declined")
+    await bob.fails("item-not-found", "set", b.join_xml("1" * 32, call=b.id), alice.bare)
+
+    # Bob calls, on the server of Alice
+    await b.join(media="video")
+    assert (await a.told("started", lambda x: x.get("actor") == bob.bare)).get("call") == b.id
+    await b.ask("leave", session=b.session)
+    await ended(bob, "cancelled", media="video")
+
+    await a.join()
+    t = a.renewing()
+    await ended(alice, "missed")
+    t.cancel()
+
+    # Nobody is heard from. The lease is shorter than the time for ringing.
+    await a.join()
+    await ended(alice, "lost")
+    a.d.inbox.clear(), b.d.inbox.clear()
+
+    # Both call: one call, which counts as answered
+    await asyncio.gather(a.join(), b.join())
+    assert a.id == b.id
+    t = a.renewing()
+    s = await a.told("started")
+    await ended(alice if s.get("actor") == alice.bare else bob, "lost", True)
+    t.cancel()
+
+
+async def test_direct_calls_removed(who, _):
+    """Devices that are removed during the call, and a reset of the MLS group"""
+    alice, bob = pair(who, True)
+    await alice.setup(), await bob.setup()
+    bob2, alice2 = await who(bob.user.split("-")[0], "b.test", "laptop").setup(first=False), await who(alice.user.split("-")[0], "a.test", "laptop").setup(first=False)
+    await chat_of(alice, bob)
+    a, b = Call(alice, bob, alice), Call(bob, alice, alice)
+    await a.join(), await b.join()
+    # The call goes on without the MLS group and with a new one that Bob is not in yet
+    await alice.iq("set", f"<reset xmlns='{M}' with='{bob.bare}' group-id='{alice.group_id(bob.bare)}'/>", alice.bare)
+    await a.renew(), await b.renew()
+    await bob.fails("item-not-found", "set", b.join_xml("1" * 32), alice.bare)
+    await alice.start(bob.bare)
+    await a.renew(), await b.renew()
+    ep = await alice.commit(bob.bare)
+    await bob.at_epoch(alice.bare, ep)
+    await a.renew(), await b.renew()
+    # Bob's server announces that the device is gone, and nobody has to commit
+    await bob2.iq("set", f"<remove-device xmlns='{M}' device='{bob.id}'/>")
+    e = await a.told("ended", timeout=3)
+    assert e.get("duration") is not None and e.get("reason") is None
+    await harness.livekit.asked("RemoveParticipant", room=a.id, identity=b.session)
+    await bob.fails("forbidden", "set", b.join_xml("1" * 32), alice.bare, "not-in-mls-group")
+    # A device of an account on the server that hosts the call
+    await a.join()
+    await alice2.iq("set", f"<remove-device xmlns='{M}' device='{alice.id}'/>")
+    e = await Call(alice2, bob, alice).told("ended", lambda e: e.get("call") == a.id, 3)
+    assert e.get("reason") == "cancelled"
+
+
+async def test_direct_calls_blocked(who, _):
+    """A blocked caller sees a call that nobody answers, wherever the call is hosted"""
+    alice, bob = pair(who, True)
+    await alice.setup(), await bob.setup()
+    await chat_of(alice, bob)
+    a, b = Call(alice, bob, alice), Call(bob, alice, alice)
+    block = lambda d, other, name="block": d.iq("set", f"<{name} xmlns='urn:xmpp:blocking'><item jid='{other.bare}'/></{name}>")
+    # At the host
+    await block(alice, bob)
+    await b.join()
+    assert (await b.current()).get("id") == b.id
+    t = b.renewing()
+    assert (await b.told("started")).get("call") == b.id
+    assert (await b.told("ended")).get("reason") == "missed"
+    t.cancel()
+    await a.quiet("started"), await a.quiet("ended", 0), await a.quiet("participants", 0)
+    await alice.fails("not-acceptable", "set", a.join_xml("1" * 32), alice.bare)
+    await block(alice, bob, "unblock")
+    # At the other server
+    await block(bob, alice)
+    await a.join()
+    await a.told("started")
+    await a.ask("leave", session=a.session)
+    await a.told("ended")
+    await b.quiet("started"), await b.quiet("ended", 0)
+    assert not [m for m in await bob.archive() if (x := m.find(f"{{{C}}}started")) is not None and x.get("call") == a.id]
+    assert not [m for m in alice.inbox if m.get("type") == "error"]
+
+
+async def test_restart_direct_calls(who, servers):
+    """Calls survive a restart, and one that rings still ends"""
+    alice, bob = pair(who, True)
+    dave = who("dave" if alice.user.startswith("alice") else "alice", "a.test")
+    await alice.setup(), await bob.setup(), await dave.setup()
+    await chat_of(alice, bob), await chat_of(alice, dave)
+    host = alice if is_ds(alice.bare, dave.bare) else dave
+    a, b, c, d = Call(alice, bob, alice), Call(bob, alice, alice), Call(alice, dave, host), Call(dave, alice, host)
+    await a.join(), await b.join(), await c.join()
+    await d.told("started")
+    await alice.close(), await dave.close()
+    servers["a.test"].stop()
+    servers["a.test"].start()
+    for x in (alice, dave):
+        await x.connect()
+        await x.returns()
+    assert set(in_call(await a.renew())) == {a.session, b.session}
+    t = [a.renewing(), b.renewing(), c.renewing()]
+    assert (await d.told("ended")).get("reason") == "missed"
+    assert (await c.told("ended")).get("call") == c.id
+    assert (await b.renew()).find("{*}call").get("id") == a.id
+    for x in t:
+        x.cancel()
+
+
+async def test_direct_calls_push(who, _):
+    """One push notification for a call that rings, none for one's own and those of strangers"""
+    alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "a.test").setup(), await who("carol", "a.test").setup()
+    await chat_of(alice, bob)
+    await carol.start(bob.bare)
+    ep = await carol.commit(bob.bare)
+    await bob.at_epoch(carol.bare, ep)
+    service = await who("dave", "a.test").setup()
+    pushes = lambda node: [m for m in service.inbox if m.tag.endswith("}iq") and m.find(f".//{{http://jabber.org/protocol/pubsub}}publish[@node='{node}']") is not None]
+    for x in (alice, bob):
+        await x.iq("set", f"<enable xmlns='urn:xmpp:push:0' jid='{service.full}' node='{x.user}'/>")
+    laptop = await who("bob", "a.test", "laptop").setup(first=False)
+    await bob.close()
+
+    async def call(caller):
+        await asyncio.sleep(1.5)  # what others were pushed for
+        service.inbox.clear()
+        x = Call(caller, bob, caller if is_ds(caller.bare, bob.bare) else bob)
+        await x.join()
+        await asyncio.sleep(1.5)
+        await x.ask("leave", session=x.session)
+        await x.told("ended")
+        await asyncio.sleep(1.5)
+        assert not pushes(alice.user)
+        return len(pushes(bob.user))
+    # MLS: the laptop is new, but Alice's device stays in the group and may call
+    assert await call(alice) == 1
+    assert await call(carol) == 0
+    # The same if none of Bob's devices is connected
+    await laptop.close()
+    await asyncio.sleep(1.5)
+    service.inbox.clear()
+    x = Call(alice, bob, alice if is_ds(alice.bare, bob.bare) else bob)
+    await x.join()
+    await asyncio.sleep(1.5)
+    n = pushes(bob.user)
+    assert len(n) == 1 and "New Message!" in ET.tostring(n[0]).decode()
+    await x.ask("leave", session=x.session)
+    await asyncio.sleep(1.5)
+    assert len(pushes(bob.user)) == 1
+
+
+# Recovery code
+
+async def test_recovery_code(who, _):
+    alice, bob = await who("alice", "a.test").setup(), await who("bob", "a.test").setup()
+    laptop = await who("alice", "a.test", "laptop").setup(first=False)
+    one, two, three = "1" * 32, "2" * 32, "3" * 32
+    info = "<query xmlns='http://jabber.org/protocol/disco#info'/>"
+    assert RC in ET.tostring(await alice.iq("get", info)).decode()
+    parse = lambda el: (el.get("id"), {b.get("protocol"): b.get("code") for b in el})
+    ask = f"<code xmlns='{RC}'/>"
+    get = lambda d: d.iq("get", ask)
+    new = lambda id_, previous="": f"<code xmlns='{RC}' id='{id_}'{f' previous={chr(39)}{previous}{chr(39)}' if previous else ''}/>"
+    mark = lambda id_, *names: f"<code xmlns='{RC}' id='{id_}'>" + "".join(f"<backup protocol='{n}'/>" for n in names) + "</code>"
+    backup = lambda: f"<recovery xmlns='{M}'>{b64(secrets.token_bytes(60))}</recovery>"
+
+    async def news(d):
+        m = await d.wait(lambda m: m.find(f"{{{RC}}}code") is not None, "changed list")
+        assert (m.get("type"), m.get("from")) == ("headline", d.bare)
+        return parse(m.find(f"{{{RC}}}code"))
+
+    for type_, xml in (("get", ask), ("set", new(one))):
+        await bob.fails("forbidden", type_, xml, alice.bare)
+    assert parse((await get(alice))[0]) == (None, {})
+    # A backup of a client that does not know the list
+    await alice.iq("set", backup())
+    assert parse((await get(laptop))[0]) == (None, {M: None})
+
+    await alice.fails("bad-request", "set", new("xyz"))
+    await alice.fails("conflict", "set", new(one, two), app="code")
+    await alice.fails("conflict", "set", mark(one, M), app="code")
+    # Two devices at once
+    results = await asyncio.gather(alice.iq("set", new(one)), laptop.iq("set", new(two)), return_exceptions=True)
+    failed = [r for r in results if isinstance(r, Error)]
+    assert len(failed) == 1 and failed[0].condition == "conflict"
+    current, (winner, other) = parse((await get(alice))[0])[0], ((alice, laptop) if isinstance(results[1], Error) else (laptop, alice))
+    assert parse(failed[0].element.find(f"{{{RC}}}code")) == (current, {M: None})
+    assert await news(other) == (current, {M: None})
+    await winner.fails("conflict", "set", new(three), app="code")
+    assert not [m for m in winner.inbox if m.find(f"{{{RC}}}code") is not None]
+
+    # Unknown protocols are listed, known ones only if there is a backup
+    await alice.iq("set", mark(current, M, "urn:xmpp:contact-book:0"))
+    assert await news(laptop) == (current, {M: current, "urn:xmpp:contact-book:0": current})
+    await alice.iq("set", new(three, current))
+    assert await news(laptop) == (three, {M: current, "urn:xmpp:contact-book:0": current})
+    await alice.fails("conflict", "set", mark(current, M), app="code")
+    # A new backup is not marked, a deleted one is not listed
+    await alice.iq("set", backup())
+    assert await news(laptop) == (three, {M: None, "urn:xmpp:contact-book:0": current})
+    await alice.iq("set", mark(three, M))
+    assert await news(laptop) == (three, {M: three, "urn:xmpp:contact-book:0": current})
+    await alice.iq("set", f"<recovery xmlns='{M}'/>")
+    assert await news(laptop) == (three, {"urn:xmpp:contact-book:0": current})
+    await alice.iq("set", mark(three, M))
+    assert parse((await get(alice))[0]) == (three, {"urn:xmpp:contact-book:0": current})
+
+
 async def test_calls_media(who, _):
     """Real audio through a real LiveKit server, encrypted with keys from MLS"""
     import numpy as np
     from livekit import rtc
+    from livekit.rtc._proto import e2ee_pb2 as proto_e2ee
     alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "b.test").setup()
     g = await group_of(alice, bob, carol)
     calls = {}
@@ -1687,7 +2109,7 @@ async def test_calls_media(who, _):
             d.room.on("track_subscribed", lambda t, pub, p, d=d: d in heard and tasks.append(asyncio.create_task(listen(d, t))))
             d.room.on("disconnected", lambda *_, d=d: d.gone.set())
             lk = calls[d].find("{*}livekit")
-            options = rtc.E2EEOptions(key_provider_options=rtc.KeyProviderOptions(ratchet_window_size=0, failure_tolerance=-1))
+            options = rtc.E2EEOptions(key_provider_options=rtc.KeyProviderOptions(ratchet_window_size=0, failure_tolerance=-1, key_derivation_function=proto_e2ee.KeyDerivationFunction.HKDF))
             await d.room.connect(lk.get("url"), lk.get("token"), rtc.RoomOptions(encryption=options))
             assert d.room.local_participant.identity == d.session
         install(alice)
@@ -1736,7 +2158,7 @@ async def test_calls_media(who, _):
         await asyncio.sleep(0.5)
         level, share = await tone(bob)
         assert level < 50, f"Wrong key: Bob hears {level}, {share}"
-        await alice.iq("set", f"<end xmlns='{C}' call='{call}'/>", channel_of(g))
+        await alice.iq("set", f"<end xmlns='{GC}' call='{call}'/>", channel_of(g))
         await asyncio.wait_for(bob.gone.wait(), 5)
     finally:
         for t in tasks:

@@ -126,6 +126,12 @@ local function get_mail_key(_, username)
 	return elem("mail-key", { id = data.id }):text(data.backup);
 end
 
+-- For mod_recovery_code
+module:hook("recovery-backups", function (event)
+	local data = read(key_store, event.username);
+	event.backups[xmlns_mail] = data and data.backup or false;
+end);
+
 local function set_mail_key(el, username, origin)
 	local id, backup, replace = el.attr.id, mail.decode(el:get_text()), el.attr.replace;
 	if not mail.is_id(id) then error(bad("Invalid 'id'")); end
@@ -138,6 +144,7 @@ local function set_mail_key(el, username, origin)
 		error(mkerr("cancel", "conflict", nil, "The account has another mail key"));
 	end
 	must("the mail key of "..username, key_store:set(username, { id = id, backup = base64.encode(backup) }));
+	module:fire_event("recovery-backup-changed", { username = username, origin = origin });
 	if changed then
 		module:log("info", "%s has a new mail key (%s)", username, replace);
 		tell_sessions(username, elem("mail-key", { id = id }), origin);
