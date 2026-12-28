@@ -3,7 +3,7 @@ import asyncio, hashlib, os, re, secrets, urllib.error
 import xml.etree.ElementTree as ET
 from cryptography.exceptions import InvalidSignature
 import mail_harness as harness
-from mail_harness import M, N, T, TM, Mail, Record, Error, b64, bin_, sha, download
+from mail_harness import LABEL, M, N, T, TM, Mail, commit_of, Record, Error, b64, bin_, sha, download
 
 side_id = lambda: secrets.token_hex(8)
 
@@ -478,6 +478,50 @@ async def test_devices(who, _):
     # The key of what came before is handed over
     await alice.hand_over(topic, [r], dave)
     assert (await dave.reads("Six")).id == r.id
+
+
+async def test_new_identity(who, _):
+    """An account starts over with a new identity key while its old devices are still in the groups"""
+    alice, bob = await people(who, "a.test", "b.test")
+    laptop, tablet = [await who("bob", "b.test", x).setup(False) for x in ("laptop", "tablet")]
+    carol = await who("carol", "a.test").setup()
+    all_, s, quiet = (alice, bob, carol), side_id(), side_id()
+    topic, _ = await alice.start("One", bob, carol)
+    for x, text in ((s, "Side"), (quiet, "Quiet")):
+        await alice.post(topic, text, bare(*all_), "<start/>", x)
+        await bob.reads(text)
+    size = lambda x, conv: len(x.m("members", conv=conv)["list"])
+    assert size(alice, topic) == 5
+    new = await who("bob", "b.test", "new").setup(False, reset=True)
+    assert (await new.reads("Quiet")).side == quiet
+    # The new device joins by itself, in the main thread and in a side thread, and its letter removes the old ones
+    for side in (None, s):
+        conv, old = new.address(topic, side), alice.epoch(alice.address(topic, side))
+        await new.join(topic, side)
+        assert size(new, conv) == 6 and new.epoch(conv) == old + 1
+        # Nobody can write as long as they are there
+        prepared = "", bin_(new.m("export", conv=conv, label=LABEL, context="", length=32)["secret"]), new.group_id(conv), old + 1
+        await new.fails("conflict", "set", new.post_xml(topic, "x", bare(*all_), side=side, prepared=prepared), topic, "proposals-pending")
+        text = f"Back in {side}"
+        r = await new.post(topic, text, bare(*all_), side=side)
+        assert r.epoch == old + 2 and r.identity == new.pub and size(new, conv) == 3
+        for x in (alice, carol):
+            y = await x.reads(text)
+            assert y.id == r.id and x.epoch(conv) == r.epoch and size(x, conv) == 3
+        assert [len(commit_of(c).findall(TM + "proposal")) for c in y.group] == [3, 3]
+        assert (await says(alice, topic, text + "!", all_, new, carol, side=side)).epoch == r.epoch
+    # It joins, but somebody else writes next
+    conv = new.address(topic, quiet)
+    await new.join(topic, quiet)
+    state = (await new.iq("get", f"<state xmlns='{M}'/>", conv))[0]
+    assert len(state.find(TM + "proposals")) == 3
+    r = await says(carol, topic, "Welcome back", all_, alice, new, side=quiet)
+    assert r.epoch == 3 and size(alice, conv) == size(new, conv) == 3
+    # Once more, and this time nobody joins. The next letter exchanges the devices.
+    newer = await who("bob", "b.test", "newer").setup(False, reset=True)
+    await asyncio.sleep(0.3)
+    r = await says(alice, topic, "And again", all_, carol, newer)
+    assert size(alice, topic) == 3 and newer.epoch(topic) == r.epoch
 
 
 async def test_groups(who, _):
