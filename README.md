@@ -121,7 +121,7 @@ token_revocation:
 ```
 
 4. Open TCP port 7881 and UDP ports 7882 and 3478 in the firewall. Let your reverse proxy forward `https://livekit.example.org`, including WebSocket connections, to port 7880 of the container.
-5. Tell Prosody about LiveKit. Put this above any `VirtualHost` or `Component` line, or with Docker into a file of its own in `/etc/prosody/conf.d/`, so that it counts for both modules:
+5. Tell Prosody about LiveKit. Put this above any `VirtualHost` or `Component` line, or with Docker into a file of its own such as `/etc/prosody/conf.d/calls.cfg.lua`, so that it counts for both modules:
 
 ```lua
 calls_livekit_url = "wss://livekit.example.org"      -- for the clients

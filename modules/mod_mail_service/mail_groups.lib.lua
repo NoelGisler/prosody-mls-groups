@@ -240,8 +240,28 @@ function lib.group(topic, side)
 		addresses = function () return { jid }; end;
 		save_state = function () lib.save(topic); end;
 		emit = function () end; -- commits wait for the next letter
-		sync = function () return {}; end; -- and proposals for the next preparation
-		query_devices = function (_, account) return query(account); end;
+		sync = function () return {}; end; -- and proposals for the next preparation, except for those from outdated()
+		query_devices = function (self, account)
+			-- Before an external commit is checked
+			return query(account):next(function (known) self:outdated(); return known; end);
+		end;
+		-- Proposes the removal of all devices that don't belong in the group any more, so that somebody can join
+		-- by themselves although there are old devices with another identity key. Pending until the epoch ends.
+		outdated = function (self)
+			local handle, d, known = self:group(), self.data, {};
+			if not handle then return; end
+			for _, p in ipairs(d.proposals) do known[p.leaf] = true; end
+			local count = #d.proposals;
+			for _, leaf in ipairs((difference(handle:leaves(), lib.members_of(thread), preparation(topic.node), side))) do
+				if not known[leaf.index] then
+					local data, ref = handle:propose_remove(leaf.index, base64.decode(d.private), base64.decode(d.public));
+					if not data then error("Could not create a proposal for "..jid..": "..tostring(ref)); end
+					table.insert(d.proposals, { leaf = leaf.index, account = leaf.account, device = leaf.device,
+						data = base64.encode(data), ref = base64.encode(ref), time = now() });
+				end
+			end
+			if #d.proposals > count then self:save(); end
+		end;
 		log_commit = function (self, ended, proposals, handshake)
 			self.data.unsent = self.data.unsent or {};
 			table.insert(self.data.unsent, { epoch = ended, proposals = proposals, handshake = handshake });
@@ -282,6 +302,19 @@ local function settle(p, seconds)
 	return promise.new(function (resolve)
 		p:next(function () resolve(nil); end, function (e) resolve(e or "failed"); end);
 		module:add_timer(seconds, function () resolve("timeout"); end);
+	end);
+end
+
+-- Has to be done before the reply to <state/>
+function lib.before_state(topic, side)
+	local work = {};
+	for i, account in ipairs(lib.members_of(topic.data.threads[side])) do
+		local roster = roster_of(account);
+		work[i] = roster and roster.stale and settle(query(account), prepare_timeout) or promise.resolve();
+	end
+	return promise.all(work):next(function ()
+		local group = existing(topic, side);
+		if group then group:outdated(); end
 	end);
 end
 
@@ -336,6 +369,8 @@ function lib.prepare(node, topic_jid, request, members, author_for, current, rep
 			local d = group.data;
 			if request.epoch < d.epoch then
 				local commits = group:commits({ attr = { after = int(request.epoch), ["group-id"] = d.gid } });
+				-- These are only for devices that join by themselves. The author gets new ones.
+				if commits then commits:remove_children("proposals"); end
 				if not commits or #commits.tags ~= d.epoch - request.epoch then
 					reply.attr.join = "true";
 					return reply;

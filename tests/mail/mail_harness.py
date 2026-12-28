@@ -233,6 +233,15 @@ def content_of(el, check=None):
     return raw
 
 
+def commit_of(el):
+    """What a <commit-file/> contains, or the element itself"""
+    if el.tag != T + "commit-file":
+        return el
+    commit = ET.fromstring(content_of(el))
+    assert commit.tag == TM + "commit"
+    return commit
+
+
 class Mail(Device):
     """A client that keeps its mail and checks what the specification tells it to check"""
     mail_keys = {}  # of the accounts; clients would hand them on by chat
@@ -243,17 +252,19 @@ class Mail(Device):
     def handle(self, el):
         pass  # the Device of the other tests takes part in chats
 
-    async def setup(self, first=True, packages=30, mail=True):
+    async def setup(self, first=True, packages=30, mail=True, reset=False):
         await self.connect()
         self.identity = self.bare
+        if reset:  # starts over with a new identity key
+            self.identity += "/" + self.resource
         self.key = self.m("device", account=self.bare)["key"]
         await self.iq("get", f"<devices xmlns='{M}'/>")
-        if first:
+        if first or reset:
             Device.identities[self.identity] = harness.mls("identity", name=self.identity)["public"]
         self.pub = Device.identities[self.identity]
         self.cert = self.m("certify", identity=self.identity, account=self.bare, device=self.id)["certificate"]
-        await self.iq("set", self.registration())
-        Mail.devices[self.key] = self.bare, self.id
+        await self.iq("set", self.registration("reset-identity") if reset else self.registration())
+        Mail.devices[self.key] = self.bare, self.id, self.pub
         # Without the identity key, a client would get this certificate by chat
         self.mail_key = Ed25519PrivateKey.generate()
         account = self.bare.encode()
@@ -312,14 +323,14 @@ class Mail(Device):
     def check_members(self, conv, members):
         accounts = {a for _, a, _ in self.m("members", conv=conv)["list"]}
         assert accounts <= set(members), f"{accounts} are in the group, but the members are {members}"
+        identities = {(Mail.devices[k][0], Mail.devices[k][2]) for _, _, k in self.m("members", conv=conv)["list"]}
+        assert len(identities) == len(accounts), "an account has two identity keys in the group"
 
     async def follow(self, topic, side, gid, changes):
         """Applies the <commit/> and <welcome/> elements of an entry or of <prepared/>"""
         conv = self.address(topic, side)
         for c in changes:
-            if c.tag == T + "commit-file":
-                c = ET.fromstring(content_of(c))
-                assert c.tag == TM + "commit"
+            c = commit_of(c)
             same = self.group_id(conv) == gid
             if c.tag == TM + "commit" and same and self.epoch(conv) == int(c.get("epoch")):
                 if p := c.findall(TM + "proposal"):
@@ -410,7 +421,7 @@ class Mail(Device):
         assert account == r.author and b64(identity) == r.identity
         conv = self.address(r.topic, r.side)
         if self.group_id(conv) == r.gid and self.epoch(conv) == r.epoch:
-            assert (account, device) in [Mail.devices[k] for _, _, k in self.m("members", conv=conv)["list"]]
+            assert (account, device, b64(identity)) in [Mail.devices[k] for _, _, k in self.m("members", conv=conv)["list"]]
         r.letter = ET.fromstring(letter)
         assert r.letter.get("topic") == r.topic and r.letter.get("side") == r.side and [t.get("jid") for t in r.letter.findall(T + "to")] == r.members
         r.keys = r.letter.find(T + "topic-keys")

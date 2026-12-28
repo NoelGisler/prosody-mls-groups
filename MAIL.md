@@ -1,6 +1,6 @@
 # Mail Topics for Prosody
 
-Server side of the draft XEP *Mail Topics* (`urn:xmpp:mail-topics:1`, 0.0.11): formatted, end-to-end encrypted letters that belong to a topic. The letters are encrypted with MLS. The server signs the record of each letter with its time of receipt, so that members can later prove what was written. It can't read any of it.
+Server side of the draft XEP *Mail Topics* (`urn:xmpp:mail-topics:1`, 0.0.12): formatted, end-to-end encrypted letters that belong to a topic. The letters are encrypted with MLS. The server signs the record of each letter with its time of receipt, so that members can later prove what was written. It can't read any of it.
 
 > **Not reviewed by a cryptographer.** The algorithms come from MLS (RFC 9420) and other published standards, and established libraries carry them out. How the draft combines them has not been checked by an expert. Don't rely on it for anything confidential before that has happened.
 
@@ -104,12 +104,12 @@ python3 mail_run.py --native ../../xmpp_mls.so
 
 `--push` adds the scenario for push notifications, which needs Prosody 13. `--prosody 'command'`, `--storage internal` and names of scenarios work as in the other tests.
 
-Results on x86 with this version (28 scenarios, of which only `push` needs Prosody 13). `recovery_code` is new and ran, together with all others, on Prosody 13.0 with SQLite and `--push`. The results below are from before it was added:
+Results on x86 with this version (29 scenarios, of which only `push` needs Prosody 13):
 
-- Prosody 0.12.4 with SQLite: the 26 without push
-- Prosody 0.12.4 with internal storage and nearly everything sent over HTTP (`mail_inline_limit = 200`, `mls_inline_limit = 200`): the 26 without push
-- Prosody 13 from the official image with SQLite, and with internal storage and nearly everything over HTTP: all 27
-- The 29 chat and group scenarios without LiveKit on Prosody 0.12.4 and 13, as `mod_mls` has changed a little
+- Prosody 0.12.4 with SQLite: the 28 without push
+- Prosody 0.12.4 with internal storage and nearly everything sent over HTTP (`mail_inline_limit = 200`, `mls_inline_limit = 200`): the 28 without push
+- Prosody 13 from the official image with SQLite, and with internal storage and nearly everything over HTTP: all 29
+- The chat, group and call scenarios are in the [README](README.md#tests)
 
 The test client was written together with the modules from the same reading of the draft. A misreading would therefore be in both, so the first independent client is the real test.
 

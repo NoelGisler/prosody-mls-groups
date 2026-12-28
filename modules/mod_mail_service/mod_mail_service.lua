@@ -938,7 +938,12 @@ local function handle_mls(event)
 		local topic = get_topic(node);
 		thread_for(topic, side, jid_bare(stanza.attr.from));
 		if not mls_requests[stanza.attr.type..":"..el.name] then error(mkerr("cancel", "feature-not-implemented")); end
-		groups.group(topic, side or "main"):handle_request(origin, stanza);
+		if el.name ~= "state" then return groups.group(topic, side or "main"):handle_request(origin, stanza); end
+		groups.before_state(topic, side or "main"):next(function ()
+			topic = get_topic(node); -- may have changed in the meantime
+			thread_for(topic, side, jid_bare(stanza.attr.from));
+			groups.group(topic, side or "main"):handle_request(origin, stanza);
+		end):next(nil, function (e) mail.send_error(origin, stanza, e); end);
 	end);
 	if not ok then mail.send_error(origin, stanza, err); end
 	return true;
