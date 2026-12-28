@@ -1,4 +1,4 @@
--- Mail Topics (urn:xmpp:mail-topics:0), key directory (section 10.6)
+-- Mail History (urn:xmpp:mail-history:0), key directory (section 7)
 --
 --   Component "keys.example.org" "mail_directory"
 --
@@ -55,7 +55,7 @@ end
 
 local throttles = cache.new(10000);
 
-module:hook("iq-set/host/"..xmlns_mail..":register-service", mail.handler(function (_, stanza)
+module:hook("iq-set/host/"..mail.xmlns_history..":register-service", mail.handler(function (_, stanza)
 	local service = stanza.attr.from;
 	if jid_split(service) or jid_prep(service) ~= service or service:find("/", 1, true) then
 		error(mkerr("auth", "forbidden", nil, "Only a mail service can register itself"));
@@ -69,16 +69,16 @@ module:hook("iq-set/host/"..xmlns_mail..":register-service", mail.handler(functi
 	return refresh(service):next(function () return true; end);
 end));
 
-module:hook("iq-get/host/"..xmlns_mail..":service-keys", mail.handler(function (el)
+module:hook("iq-get/host/"..mail.xmlns_history..":service-keys", mail.handler(function (el)
 	local service = jid_prep(el.attr.service);
 	if not service then error(mail.bad("Invalid 'service'")); end
-	local document = elem("service-history", { service = service, stamp = datetime.datetime() });
+	local document = mail.history_el("service-history", { service = service, stamp = datetime.datetime() });
 	for _, certificate in ipairs((store:get(service) or { certificates = {} }).certificates) do
 		document:tag("service-certificate", { first = datetime.datetime(certificate.first), last = datetime.datetime(certificate.last) })
 			:text(certificate.data):up();
 	end
 	local raw = tostring(document);
-	return elem("service-keys", { service = service, signature = base64.encode(assert(native.sign(key.secret, raw))) }):text(base64.encode(raw));
+	return mail.history_el("service-keys", { service = service, signature = base64.encode(assert(native.sign(key.secret, raw))) }):text(base64.encode(raw));
 end));
 
 -- So that the operator can publish the directory's own certificate

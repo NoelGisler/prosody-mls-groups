@@ -2,9 +2,9 @@
 
 a.test (127.0.0.1) hosts mail.a.test, b.test (127.0.0.2) hosts mail.b.test and the key
 directory keys.b.test. Both have certificates of a test CA. c.test (127.0.0.3) has one that
-nobody trusts, so it is only known by Server Dialback. All names have to be in /etc/hosts.
+nobody trusts, so it is only known by Server Dialback.
 """
-import asyncio, base64, hashlib, json, os, secrets, ssl, subprocess, sys, urllib.request
+import asyncio, base64, hashlib, json, os, secrets, socket, ssl, subprocess, sys, urllib.request
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
@@ -15,8 +15,13 @@ from harness import Client, Error, b64
 
 N = "urn:xmpp:mail-topics:0"
 T = "{" + N + "}"
+NH = "urn:xmpp:mail-history:0"
+TH = "{" + NH + "}"
 harness.IPS.update({"a.test": "127.0.0.1", "b.test": "127.0.0.2", "c.test": "127.0.0.3"})
 NAMES = {"a.test": ["a.test", "mail.a.test", "upload.a.test", "inside.a.test"], "b.test": ["b.test", "mail.b.test", "keys.b.test"], "c.test": ["c.test", "mail.c.test"]}
+# The names exist only here. Prosody finds them through the file 'hosts' of each server.
+system_lookup = socket.getaddrinfo
+socket.getaddrinfo = lambda name, *a, **b: system_lookup(next((harness.IPS[h] for h, n in NAMES.items() if name in n), name), *a, **b)
 sha = lambda b: b64(hashlib.sha256(b).digest())
 bin_ = base64.b64decode
 
@@ -53,6 +58,7 @@ class Server:
   http_external_url = "https://mail.{host}:5281/"
   modules_enabled = {{ "mail_test" }}
   mail_service_directories = {{ {'"keys.b.test"' if letter == "a" else ""} }}
+  mail_service_history = {"false" if letter == "c" else "true"}
 {tls("mail." + host)}'''
         if letter == "b":
             component += f'Component "keys.b.test" "mail_directory"\n{tls("keys.b.test")}'
@@ -196,7 +202,7 @@ class Record:
         """The entry as a client would supply it"""
         s = f" signature='{self.signature}'" if signature and self.signature else ""
         d = data and self.data()
-        return f"<entry><record{s}>{b64(self.raw)}</record>" + (f"<key>{key}</key>" if key else "") + (f"<data>{d}</data>" if d else "") + "</entry>"
+        return f"<entry xmlns='{N}'><record{s}>{b64(self.raw)}</record>" + (f"<key>{key}</key>" if key else "") + (f"<data>{d}</data>" if d else "") + "</entry>"
 
 
 class Mail(Client):
@@ -321,7 +327,7 @@ class Mail(Client):
     async def reseal(self, topic, records, receiver, side=None):
         keys = "".join(f"<key entry='{r.id}'>{crypto('reseal', name=self.bare, key=r.key, to=receiver.certificate)['key']}</key>" for r in records)
         s = f" side='{side}'" if side else ""
-        return await self.iq("set", f"<reseal xmlns='{N}' jid='{receiver.bare}'{s}>{keys}</reseal>", topic)
+        return await self.iq("set", f"<reseal xmlns='{NH}' jid='{receiver.bare}'{s}>{keys}</reseal>", topic)
 
     async def history(self, topic, attr=""):
         r = [Record(e) for e in (await self.iq("get", f"<history xmlns='{N}' {attr}/>", topic))[0]]

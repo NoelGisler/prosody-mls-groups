@@ -12,17 +12,14 @@ Groups 0.0.8 only clarifies 0.0.7. It settles what came up while writing the spa
 - MLS requests and archive queries to an open channel, and requests for positions and moderation to the space, lead to `<bad-request/>`. (16)
 - An `<admit/>` can wait for KeyPackages, so that a later request may be carried out first. The order in the log counts. (16)
 
-## Mail Topics
+## Mail
 
-The mail modules follow Mail Topics 0.0.7, which settles what came up while writing them:
+The mail modules follow Mail Topics 0.0.8 and Mail History 0.0.1, which settle what came up while writing them. Not obvious from the code:
 
-- `<post/>` with `<start continues='' entry=''/>` contains the last old record as `<entry/>`. Members, order, 'since' and owner come from it. (10.4)
-- A key packet that a member hands over is kept beside the others, with 'from', and never replaces one of the author or another member. (10.1)
-- 'from' in `<history/>` begins with the entry named. (9.4)
-- `<key-link/>` has a request of its own, because the result of an iq can have only one child. (6.7.3)
-- `<correspondents/>` shows the list of authors, `<forget/>` deletes from it. (12.1)
-- An error of the type 'modify' ends the delivery of an entry at once, any other that isn't named is retried. (9.1)
-- The own server accepts the record of the user's own departure. (8.6)
-- An unknown cursor leads to the oldest entry with gap='true'. (9.2)
+- Members, order, 'since' and owner of a continued topic come from the old record in `<continues/>`. The first new record has no 'previous'. (History 6.2)
+- A key packet that a member hands over is kept beside the others, with 'from', and never replaces one of the author or another member. (History 5.2, Topics 9.1)
+- `<key-link/>` has a request of its own, because the result of an iq can have only one child. (Topics 6.7.3)
+- An error of the type 'modify' ends the delivery of an entry at once, any other that isn't named is retried. (Topics 9.1)
+- Without Mail History, only the address of a deleted topic is kept, so that nobody can start another one there. (Topics 8.7)
 
-Open: a mail service can't check the signature of another one. If somebody objects to a continued history, a dishonest member can supply the named record with a wrong signature first. Clients then ignore the objection. (18.4)
+Open: a mail service can't check the signature of another one. If somebody objects to a continued history, a dishonest member can supply the named record with a wrong signature first. Clients then ignore the objection. (History 11.1)

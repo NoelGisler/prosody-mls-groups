@@ -1,4 +1,4 @@
--- What the modules for "Mail Topics" (urn:xmpp:mail-topics:0) have in common:
+-- What the modules for "Mail Topics" (urn:xmpp:mail-topics:0) and "Mail History" (urn:xmpp:mail-history:0) have in common:
 -- errors, entries and their records, and large data (section 8.4).
 -- luacheck: globals module prosody
 
@@ -18,7 +18,8 @@ local dm = require "util.datamanager";
 local now = os.time;
 
 local xmlns_mail = "urn:xmpp:mail-topics:0";
-local lib = { xmlns = xmlns_mail };
+local xmlns_history = "urn:xmpp:mail-history:0";
+local lib = { xmlns = xmlns_mail, xmlns_history = xmlns_history };
 
 -- Letters whose Base64 is larger than this go by HTTP
 local inline_limit = module:get_option_number("mail_inline_limit", 65536);
@@ -64,11 +65,12 @@ function lib.is_account(jid)
 	return node ~= nil and resource == nil and jid_prep(jid) == jid;
 end
 
--- Children that are ours. Those built here have no namespace of their own.
-local function each(el, name)
+-- Children that are ours, or in another namespace. Those built here have none of their own.
+local function each(el, name, xmlns)
+	xmlns = xmlns or xmlns_mail;
 	local list = {};
 	for _, child in ipairs(el.tags) do
-		if (not name or child.name == name) and (child.attr.xmlns == nil or child.attr.xmlns == xmlns_mail) then list[#list+1] = child; end
+		if (not name or child.name == name) and (child.attr.xmlns == nil or child.attr.xmlns == xmlns) then list[#list+1] = child; end
 	end
 	return list;
 end
@@ -88,6 +90,12 @@ local mkerr = lib.error;
 function lib.el(name, attr)
 	attr = attr or {};
 	attr.xmlns = xmlns_mail;
+	return st.stanza(name, attr);
+end
+
+function lib.history_el(name, attr)
+	attr = attr or {};
+	attr.xmlns = xmlns_history;
 	return st.stanza(name, attr);
 end
 
@@ -225,6 +233,9 @@ local function parse_record(raw)
 			record.changes[#record.changes+1] = { name = el.name, attr = el.attr };
 		end
 	end
+	-- Of what other documents add, only this matters to a server
+	local continues = each(doc, "continues", xmlns_history)[1];
+	record.continues = continues and continues.attr.topic;
 	return record;
 end
 

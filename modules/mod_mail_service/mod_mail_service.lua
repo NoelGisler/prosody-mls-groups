@@ -3,8 +3,8 @@
 --   Component "mail.example.org" "mail_service"
 --
 -- Hosts the topics: puts the letters in order, signs a record of each one, delivers
--- them to the accounts, and lets members bring back what has been deleted.
--- It can't read letters.
+-- them to the accounts. It can't read letters. What Mail History adds, by which members
+-- bring back what has been deleted, is in mail_history.lib.lua and can be switched off.
 
 local st = require "util.stanza";
 local promise = require "util.promise";
@@ -31,6 +31,7 @@ module:add_feature(xmlns_mail);
 mail.serve_blobs("/mail-topics");
 
 local restrict_creation = module:get_option("mail_service_restrict_creation", "local"); -- "local", true (admins) or false
+local with_history = module:get_option_boolean("mail_service_history", true);
 local retention_days = module:get_option_number("mail_service_retention_days", 180);
 local delivery_days = module:get_option_number("mail_service_delivery_days", 30);
 local max_letter = module:get_option_number("mail_service_max_letter", 1024 * 1024);
@@ -47,20 +48,13 @@ if delivery_days < 14 then module:log("warn", "mail_service_delivery_days is bel
 
 local states = module:open_store("mail_topics"); -- by localpart
 local entry_store = module:open_store("mail_entries"); -- by "localpart/ID of the entry in hexadecimal"
-local lines = module:open_store("mail_lines"); -- by localpart: { main = ID, sides = { [side] = ID } }, of what was deleted
+local lines = module:open_store("mail_lines"); -- by localpart: { main = ID, sides = { [side] = ID } }, of what was deleted. The IDs are for Mail History only.
 local key_store = module:open_store("mail_service_keys");
 
 -- The key of the service ---------------------------------------------------------
 
 local native = mail.load_native();
 local keys = mail.load_keys(native, key_store); -- { { secret, certificate, fingerprint }, ... }, the current one first
-
-local function is_own_signature(data, signature)
-	for _, key in ipairs(keys) do
-		if native.verify(key.certificate, data, signature) then return true; end
-	end
-	return false;
-end
 
 -- Topics ---------------------------------------------------------------------------
 --
@@ -70,9 +64,11 @@ end
 --   owner, ended, part, number, received   as in the last record
 --   last      ID of the last record
 --   entries   { [ID] = { prev, part, n, order, author, data (hash of the letter), missing (the letter is), since = { [part] = true } } }
---   wanted    { [ID] = order } of entries that members can supply
+--   wanted    { [ID] = order } of entries that members can supply (Mail History)
 --   positions { [jid] = { delivered, read, undelivered, unreadable = { [ID] = true } } }
 --   out       { [jid] = { { id, time, bare }, ..., tries } } what has not been delivered yet
+
+local extension; -- what mail_history.lib.lua returns, or nil. Loaded below.
 
 local topics = setmetatable({}, { __mode = "v" }); -- all that are in use, so that there is only one object for each
 local recent = cache.new(module:get_option_number("mail_service_cache_size", 500));
@@ -293,7 +289,7 @@ end
 
 -- Creates, signs and stores the next record of a thread, and queues it for all members. The topic
 -- has to be saved afterwards. 'what' has:
---   author, changes = { { name, attr } }, new_part, recipients_too = { jid } (get only the record),
+--   author, changes = { { name, attr } }, others = the same from other documents, new_part, recipients_too = { jid } (get only the record),
 --   and for a letter: held (from mail.collect), key_hash, keys = { [jid] = key packets as in mail.with_key }
 local function append(topic, side, what)
 	local thread = topic.data.threads[side];
@@ -306,6 +302,7 @@ local function append(topic, side, what)
 		author = what.author, previous = thread.last, ended = thread.ended and "true" or nil;
 	});
 	for _, change in ipairs(what.changes) do record:tag(change.name, change.attr):up(); end
+	for _, other in ipairs(what.others or {}) do record:tag(other.name, other.attr):up(); end
 	local held = what.held;
 	if held then
 		record:tag("data", { size = int(held.data.size), sha256 = held.data.sha256, ["key-hash"] = what.key_hash }):up();
@@ -347,13 +344,16 @@ local function without(members, jid)
 end
 
 local function delete_topic(topic)
-	-- The line that shows later which record was the last one comes first
-	local kept = lines:get(topic.node) or { sides = {} };
-	for side, thread in pairs(topic.data.threads) do
-		if side == "main" then kept.main = thread.last; else kept.sides[side] = thread.last; end
+	-- The line by which the address stays taken comes first. For Mail History, it also shows which records were the last ones.
+	local kept = { sides = {} };
+	if extension then
+		kept = lines:get(topic.node) or kept;
+		for side, thread in pairs(topic.data.threads) do
+			if side == "main" then kept.main = thread.last; else kept.sides[side] = thread.last; end
+		end
 	end
 	local ok, err = lines:set(topic.node, kept);
-	if not ok then error("Could not store the last records of "..topic.jid..": "..tostring(err)); end
+	if not ok then error("Could not store the address of "..topic.jid..": "..tostring(err)); end
 	ok, err = states:set(topic.node, nil);
 	if not ok then error("Could not delete "..topic.jid..": "..tostring(err)); end
 	topic.deleted = true;
@@ -436,18 +436,21 @@ local function same_list(to, members)
 	return true;
 end
 
-local change_names = { start = true, add = true, remove = true, owner = true, ["end"] = true, reopen = true, objection = true };
+local change_names = { start = true, add = true, remove = true, owner = true, ["end"] = true, reopen = true };
+
+local function unsupported(text) return mkerr("cancel", "feature-not-implemented", nil, text); end
 
 local function parse_post(el, from)
-	local request = { from = from, side = el.attr.side, to = {}, keys = {}, files = {}, changes = {} };
+	local request = { from = from, side = el.attr.side, to = {}, keys = {}, files = {}, changes = {}, others = {} };
 	if request.side and not mail.is_side(request.side) then error(bad("Invalid 'side'")); end
-	for _, c in ipairs(each(el)) do
-		if change_names[c.name] then
+	for _, c in ipairs(el.tags) do
+		if c.attr.xmlns ~= xmlns_mail then
+			if not (extension and extension.parse(c, request)) then error(unsupported("Unknown element <"..c.name.."/>")); end
+		elseif change_names[c.name] then
 			local first = request.changes[1];
 			if first and not (first.name == "add" and c.name == "add") then error(bad("More than one kind of change")); end
 			local attr = {};
-			local allowed = c.name == "start" and { "continues", "entry" } or c.name == "add" and { "jid", "history" }
-				or c.name == "objection" and { "entry", "service", "fingerprint" } or (c.name == "remove" or c.name == "owner") and { "jid" } or {};
+			local allowed = c.name == "add" and { "jid", "history" } or (c.name == "remove" or c.name == "owner") and { "jid" } or {};
 			for _, name in ipairs(allowed) do attr[name] = c.attr[name]; end
 			if (c.name == "add" or c.name == "remove" or c.name == "owner") and not (attr.jid and mail.is_account(attr.jid)) then
 				error(bad("Invalid 'jid' in <"..c.name.."/>"));
@@ -464,14 +467,13 @@ local function parse_post(el, from)
 			request.key_hash = c.attr["key-hash"];
 		elseif c.name == "file" then
 			request.files[#request.files+1] = mail.parse_data(c);
-		elseif c.name == "entry" and not request.old then
-			request.old = mail.parse_entry(c);
 		else
 			error(bad("Unexpected <"..c.name.."/>"));
 		end
 	end
 	if not request.data or not mail.is_hash(request.key_hash) then error(bad("The letter or its key hash is missing")); end
 	if #request.to == 0 then error(bad("No recipients")); end
+	if extension then extension.check(request); end
 	if #request.files > max_files then error(mkerr("modify", "policy-violation", nil, "Too many files")); end
 	return request;
 end
@@ -484,11 +486,10 @@ end
 
 -- Checks a <start/>, and returns the thread as it will be
 local function plan_start(request, node, topic)
-	local start, from = request.changes[1].attr, request.from;
+	local from = request.from;
 	local members, owner = {}, nil;
 	if request.side then
 		local main, own = thread_for(topic, nil, from);
-		if start.continues or start.entry or request.old then error(bad("Side threads can't be continued")); end
 		local existing = topic.data.threads[request.side];
 		if existing then
 			local id = member_of(existing, from) and find_letter(existing, from, request.data.sha256);
@@ -515,23 +516,14 @@ local function plan_start(request, node, topic)
 	if not may_start(from) then error(mkerr("auth", "forbidden")); end
 	if #request.to > max_members then error(mkerr("modify", "policy-violation", nil, "Too many members")); end
 
-	if start.continues or start.entry or request.old then
-		-- Members, order and owner come from the last record of the old topic
-		local old = request.old;
-		if not (old and start.continues and old.id == start.entry and old.record.topic == start.continues and not old.record.side) then
-			error(bad("To continue a topic, its last record has to be included"));
-		end
-		if not mail.has_member(old.record, from) then error(mkerr("auth", "forbidden")); end
-		if not old.record.owner or not same_list(request.to, old.record.members) then error(bad("The recipients have to be the members in the old record")); end
-		members, owner = old.record.members, old.record.owner;
+	if request.continues then
+		members, owner = extension.continued_members(request);
 	else
 		if request.to[1].jid ~= from then error(bad("The author comes first")); end
 		for i, to in ipairs(request.to) do members[i] = { jid = to.jid }; end
 		owner = from;
 	end
-	local thread = new_thread(members, owner);
-	if request.old then thread.last = request.old.id; end
-	return thread;
+	return new_thread(members, owner);
 end
 
 -- Checks a request to post. Returns what append() needs and a function that changes the
@@ -547,8 +539,6 @@ local function plan(request, node)
 			topic.data.threads[request.side or "main"] = thread;
 			return topic, {};
 		end;
-	elseif request.old then
-		error(bad("Unexpected <entry/>"));
 	end
 
 	local side = request.side or "main";
@@ -566,7 +556,8 @@ local function plan(request, node)
 		for i, member in ipairs(thread.members) do members[i] = member; end
 		for _, add in ipairs(request.changes) do
 			local jid, history = add.attr.jid, add.attr.history;
-			if history ~= "all" and history ~= "none" then error(bad("Invalid 'history'")); end
+			if not history then error(bad("'history' is missing")); end
+			if history ~= "none" and not (history == "all" and extension) then error(unsupported("This value of 'history' is not supported")); end
 			if member_of({ members = members }, jid) then error(members_changed(topic, thread)); end
 			if history == "none" then new_part = new_part or random_part(); end
 			members[#members+1] = { jid = jid, since = history == "none" and new_part or history == "all" and author.since or nil };
@@ -586,9 +577,6 @@ local function plan(request, node)
 		ended = true;
 	elseif change.name == "reopen" then
 		ended = false;
-	elseif change.name == "objection" then
-		local attr = change.attr;
-		if not (attr.entry and mail.is_hash(attr.entry) or attr.service and (attr.fingerprint or ""):match("^%x+$")) then error(bad("Invalid objection")); end
 	end
 	if not same_list(request.to, members) then error(members_changed(topic, thread)); end
 
@@ -597,24 +585,6 @@ local function plan(request, node)
 		if removed then thread.positions[removed] = nil; end
 		return topic, { new_part = new_part ~= nil, part = new_part, removed = removed };
 	end;
-end
-
--- An entry that was not created here. 'order' puts it in its place for receipts.
-local function add_foreign(topic, side, entry, held, order)
-	local thread = topic.data.threads[side];
-	local record = entry.record;
-	local missing = record.data ~= nil and not (held and held.data) or #record.files > (held and #held.files or 0);
-	set_item(topic, entry.id, {
-		record = base64.encode(entry.raw), signature = entry.signature, foreign = true;
-		data = held and held.data, files = held and held.files, keys = {};
-	});
-	if held then mail.keep(held, item_key(topic, entry.id)); end
-	thread.entries[entry.id] = {
-		prev = record.previous, part = record.part, n = record.number, order = order, author = record.author;
-		data = record.data and record.data.sha256, missing = missing or nil, since = since_set(record.members);
-	};
-	thread.wanted[entry.id] = nil;
-	if record.previous and not thread.entries[record.previous] then thread.wanted[record.previous] = order - 1; end
 end
 
 local function posted(topic, id) return record_element("posted", topic, id); end
@@ -642,17 +612,13 @@ handlers["set:post"] = function (el, from, node)
 		change_topic(topic, function ()
 			local side = request.side or "main";
 			local thread = topic.data.threads[side];
-			what.author, what.changes, what.held, what.key_hash = from, request.changes, held, request.key_hash;
+			what.author, what.changes, what.others, what.held, what.key_hash = from, request.changes, request.others, held, request.key_hash;
 			what.keys = {};
 			for jid, key in pairs(request.keys) do what.keys[jid] = mail.with_key(nil, nil, key); end
 			what.recipients_too = what.removed and { what.removed } or nil;
-			if request.old then add_foreign(topic, side, request.old, nil, 0); end
 			id = append(topic, side, what);
 			if what.removed then leave_sides(topic, what.removed, from); end
-			local change = request.changes[1];
-			if change and change.name == "objection" and change.attr.entry and not thread.entries[change.attr.entry] then
-				thread.wanted[change.attr.entry] = 0;
-			end
+			if extension then extension.posted(topic, request); end
 			save(topic);
 		end);
 		topics[node] = topic;
@@ -736,159 +702,23 @@ handlers["get:positions"] = function (el, from, node)
 	return reply;
 end
 
--- Whether there can be entries for this member that the server doesn't have
-local function is_incomplete(thread, member)
-	if not member.since then return next(thread.wanted) ~= nil; end
-	for _, entry in pairs(thread.entries) do
-		if entry.part == member.since and entry.n == 1 then return false; end
-	end
-	return true;
-end
-
-handlers["set:reseal"] = function (el, from, node)
-	local topic = get_topic(node);
-	local side = el.attr.side or "main";
-	local thread, giver = thread_for(topic, el.attr.side, from);
-	local receiver = member_of(thread, el.attr.jid);
-	if not receiver then
-		if side == "main" then error(members_changed(topic, thread)); end
-		error(unknown());
-	end
-	local list = each(el, "key");
-	if #list == 0 or #list > 100 then error(bad("Between 1 and 100 keys")); end
-	local packets, missing = {}, elem("history-missing");
-	for i, key in ipairs(list) do
-		local id, packet = key.attr.entry, mail.key_packet(key);
-		if not mail.is_hash(id) or not packet then error(bad("Invalid <key/>")); end
-		local entry = thread.entries[id];
-		if entry and not (visible(entry, giver) and visible(entry, receiver)) or not entry and not is_incomplete(thread, receiver) then
-			error(unknown());
-		elseif not entry or entry.missing then
-			missing:tag("missing", { entry = id }):up();
-		elseif not entry.data then
-			error(bad("There is no letter in this entry"));
-		end
-		packets[i] = { id = id, packet = packet };
-	end
-	if missing.tags[1] then error(mkerr("modify", "conflict", missing)); end
-	local position = thread.positions[receiver.jid];
-	for _, key in ipairs(packets) do
-		local item = get_item(topic, key.id);
-		item.keys = item.keys or {};
-		item.keys[receiver.jid] = mail.with_key(item.keys[receiver.jid], from, key.packet);
-		set_item(topic, key.id, item);
-		if position and position.unreadable then
-			position.unreadable[key.id] = nil;
-			if not next(position.unreadable) then position.unreadable = nil; end
-		end
-		enqueue(thread, receiver.jid, key.id);
-	end
-	topic.data.last = now();
-	save(topic);
-	deliver_all(topic);
-	return true;
-end
-
-handlers["set:supply"] = function (el, from, node)
-	thread_for(get_topic(node), nil, from);
-	local work = promise.resolve();
-	for _, entry_el in ipairs(each(el, "entry")) do
-		local entry = mail.parse_entry(entry_el);
-		local side = entry.record.side or "main";
-		-- What is still needed of this entry: "all", "letter", or nil
-		local function needed()
-			local topic = get_topic(node);
-			local thread = thread_for(topic, entry.record.side, from);
-			local known = thread.entries[entry.id];
-			if known then return known.missing and mail.is_complete(entry) and "letter" or nil, topic, thread, known; end
-			if not thread.wanted[entry.id] then
-				error(mkerr("cancel", "not-acceptable", nil, "No entry that the server has comes after this one"));
-			end
-			return "all", topic, thread;
-		end
-		work = work:next(function ()
-			if not needed() then return; end
-			return mail.collect(entry.data, entry.files, max_letter, max_file):next(function (held)
-				local ok, what, topic, thread, known = pcall(needed);
-				if not ok or not what then
-					mail.drop(held);
-					if not ok then error(what); end
-					return;
-				end
-				if what == "letter" then
-					local item = get_item(topic, entry.id);
-					item.data, item.files = held.data, held.files;
-					set_item(topic, entry.id, item);
-					mail.keep(held, item_key(topic, entry.id));
-					known.missing = nil;
-				else
-					add_foreign(topic, side, entry, held, thread.wanted[entry.id]);
-				end
-				topic.data.last = now();
-				save(topic);
-			end);
-		end);
-	end
-	return work:next(function () return true; end);
-end
-
-handlers["set:restore"] = function (el, from, node)
-	local entry_el = child(el, "entry");
-	if not entry_el then error(bad("No entry")); end
-	local entry = mail.parse_entry(entry_el);
-	local record = entry.record;
-	local side = record.side or "main";
-	if record.topic ~= node.."@"..host then error(bad("The record belongs to another topic")); end
-	if not entry.signature or not is_own_signature(entry.raw, base64.decode(entry.signature)) then
-		error(mkerr("cancel", "not-acceptable", elem("unverifiable")));
-	end
-	if not mail.has_member(record, from) then error(unknown()); end
-
-	local topic = get_topic(node);
-	if side ~= "main" then thread_for(topic, nil, from); end
-	local kept = lines:get(node) or { sides = {} };
-	if topic and topic.data.threads[side] then
-		-- Somebody else was faster
-		thread_for(topic, record.side, from);
-		return true;
-	end
-	local last = kept.sides[side];
-	if side == "main" then last = kept.main; end
-	if not last then error(mkerr("cancel", "not-acceptable", elem("unverifiable"))); end
-	if last ~= entry.id then error(mkerr("cancel", "conflict", elem("outdated"))); end
-
-	topic = topic or new_topic(node);
-	local thread = new_thread(record.members, record.owner);
-	thread.last, thread.part, thread.number, thread.received, thread.ended = entry.id, record.part, record.number, record.received, record.ended;
-	topic.data.threads[side] = thread;
-	topic.data.last = now();
-	add_foreign(topic, side, entry, nil, 0);
-	if side ~= "main" then
-		-- Who has left the topic in the meantime
-		local main, gone = topic.data.threads.main, {};
-		for _, member in ipairs(record.members) do
-			if not member_of(main, member.jid) then gone[#gone+1] = member.jid; end
-		end
-		for _, jid in ipairs(gone) do
-			thread.members = without(thread.members, jid);
-			append(topic, side, { changes = { { name = "left", attr = { jid = jid } } } });
-		end
-	end
-	topics[node] = topic;
-	recent:set(node, topic);
-	save(topic);
-	if side == "main" then kept.main = nil; else kept.sides[side] = nil; end
-	lines:set(node, next(kept.sides) and kept or nil);
-	deliver_all(topic);
-	module:log("info", "%s brought back %s", from, topic.jid);
-	return true;
+if with_history then
+	extension = module:require "mail_history" {
+		keys = keys, native = native, topics = topics, recent = recent, lines = lines, handlers = handlers;
+		max_letter = max_letter, max_file = max_file;
+		get_topic = get_topic, new_topic = new_topic, save = save, new_thread = new_thread, append = append;
+		member_of = member_of, thread_for = thread_for, visible = visible, since_set = since_set, without = without, same_list = same_list;
+		item_key = item_key, get_item = get_item, set_item = set_item, members_changed = members_changed;
+		enqueue = enqueue, deliver_all = deliver_all;
+	};
 end
 
 module:hook("iq/bare", function (event)
 	local stanza = event.stanza;
 	local el = stanza.tags[1];
-	if (stanza.attr.type ~= "get" and stanza.attr.type ~= "set") or not el or el.attr.xmlns ~= xmlns_mail then return; end
-	local handler = handlers[stanza.attr.type..":"..el.name];
+	if (stanza.attr.type ~= "get" and stanza.attr.type ~= "set") or not el then return; end
+	local list = el.attr.xmlns == xmlns_mail and handlers or extension and el.attr.xmlns == mail.xmlns_history and extension.handlers;
+	local handler = list and list[stanza.attr.type..":"..el.name];
 	if not handler then return; end
 	return mail.handler(function ()
 		return handler(el, jid_bare(stanza.attr.from), (jid_split(stanza.attr.to)));
@@ -937,18 +767,6 @@ module:add_timer(module:get_option_number("mail_service_startup_delay", 10), fun
 		if topic then deliver_all(topic); end
 	end
 end);
-
-for directory in module:get_option_set("mail_service_directories", {}) do
-	local function register(tries)
-		mail.send_iq("set", host, directory, elem("register-service")):next(function ()
-			module:log("info", "Registered with the key directory %s", directory);
-		end, function (e)
-			module:log(tries == 1 and "warn" or "debug", "Could not register with the key directory %s: %s", directory, type(e) == "table" and e.condition or e);
-			if tries < 100 then module:add_timer(mail.backoff(tries), function () register(tries + 1); end); end
-		end);
-	end
-	module:add_timer(5, function () register(1); end);
-end
 
 local function save_all()
 	for _, topic in pairs(topics) do

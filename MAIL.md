@@ -1,16 +1,19 @@
 # Mail Topics for Prosody
 
-Server side of the draft XEP *Mail Topics* (`urn:xmpp:mail-topics:0`, 0.0.7): formatted, end-to-end encrypted letters that belong to a topic.
+Server side of two draft XEPs:
 
-> **Not reviewed by a cryptographer.** The algorithms come from OpenPGP (RFC 9580) and are done by an established library. How the draft combines them has not been checked by an expert. Don't rely on it for anything confidential before that has happened. The draft lists what has to be reviewed in section 18.5.
+- *Mail Topics* (`urn:xmpp:mail-topics:0`, 0.0.8): formatted, end-to-end encrypted letters that belong to a topic.
+- *Mail History* (`urn:xmpp:mail-history:0`, 0.0.1), optional: members can give earlier letters to somebody else, and continue a topic after its server has deleted it or is gone. `mail_service_history = false` switches it off. Mail works without it.
 
-This is a first version, tested only with a test client. The draft may still change in a way that makes existing mail unusable.
+> **Not reviewed by a cryptographer.** The algorithms come from OpenPGP (RFC 9580) and are done by an established library. How the drafts combine them has not been checked by an expert. Don't rely on it for anything confidential before that has happened. The drafts list what has to be reviewed, in section 17.5 of Mail Topics and 11.3 of Mail History.
+
+This is a first version, tested only with a test client. The drafts may still change in a way that makes existing mail unusable.
 
 | Module | Where it is loaded | What it does |
 |---|---|---|
 | `mod_mail_accounts` | user host | keys and their backup, mailbox, topic settings, blocking, archive of whole topics, notice about lost access |
-| `mod_mail_service` | component | hosts topics: puts letters in order, signs the history, passes letters on, brings deleted topics back |
-| `mod_mail_directory` | component, optional | remembers which keys mail services have had |
+| `mod_mail_service` | component | hosts topics: puts letters in order, signs the history, passes letters on. Mail History is in its file `mail_history.lib.lua`. |
+| `mod_mail_directory` | component, optional | part of Mail History: remembers which keys mail services have had |
 | `xmpp_mail.so` | loaded by the two components | lets Prosody call the OpenPGP library |
 
 `mod_mail_accounts` and `mod_mail_directory` use a file from `mod_mail_service`, so keep all three folders in the module path. Mail doesn't need the modules for chat, and chat doesn't need these.
@@ -68,7 +71,7 @@ Defaults are in brackets.
 
 **All modules:** `mail_native_library` (otherwise `require "xmpp_mail"`), `mail_inline_limit` (65536 characters; larger letters go over HTTP), `mail_trusted_upload_hosts` (none), `mail_fetch_timeout` (120 s).
 
-**`mod_mail_service`:** `mail_service_restrict_creation` (`"local"`: only users of the parent domain; `true`: only `admins`; `false`: anyone), `mail_service_retention_days` (180 after the last letter), `mail_service_delivery_days` (30), `mail_service_max_letter` (1 MiB), `mail_service_max_file` (25 MiB), `mail_service_max_files` (50 per letter), `mail_service_max_members` (200), `mail_service_letters_per_minute` (60), `mail_service_topics_per_hour` (200), `mail_service_deliver_timeout` (180 s), `mail_service_directories` (none; the key directories to register with), `mail_service_cache_size` (500), `mail_service_startup_delay` (10 s).
+**`mod_mail_service`:** `mail_service_history` (true; offer Mail History), `mail_service_restrict_creation` (`"local"`: only users of the parent domain; `true`: only `admins`; `false`: anyone), `mail_service_retention_days` (180 after the last letter), `mail_service_delivery_days` (30), `mail_service_max_letter` (1 MiB), `mail_service_max_file` (25 MiB), `mail_service_max_files` (50 per letter), `mail_service_max_members` (200), `mail_service_letters_per_minute` (60), `mail_service_topics_per_hour` (200), `mail_service_deliver_timeout` (180 s), `mail_service_directories` (none; the key directories to register with, only with Mail History), `mail_service_cache_size` (500), `mail_service_startup_delay` (10 s).
 
 **`mod_mail_accounts`:** `mail_retention_days` (30), `mail_unfetched` (`"keep"`: mail that no device has fetched is not deleted; or `"delete"`), `mail_backup_limit` (500 MiB per account for topics that the user wants to keep), `mail_max_letter` (4 MiB), `mail_max_file` (100 MiB), `mail_max_private_size` (1 MiB), `mail_stranger_topics_per_day` (30), `mail_directory_lookups_per_hour` (60), `mail_cache_size` (200), `mail_startup_delay` (10 s).
 
@@ -78,23 +81,17 @@ Defaults are in brackets.
 
 Creating the service's key, signing and checking signatures is done by [rPGP](https://github.com/rpgp/rpgp) 0.23.1. Hashes come from Prosody, which uses OpenSSL. The server can't read letters: it never has a user's key other than as an encrypted backup.
 
-These rules come from the draft, so no library covers them. They are our own code and should be reviewed by a person:
+These rules come from the drafts, so no library covers them. They are our own code and should be reviewed by a person:
 
 - `native-mail/src/lib.rs`: which kind of key and signature is created and accepted.
 - `mail_common.lib.lua`, `parse_record` and what follows: how a record is read, and the comparison of its hash.
-- `mod_mail_service.lua`: who may write, change members, see which letters, and hand over keys; how a deleted topic is brought back and checked.
+- `mod_mail_service.lua`: who may write, change members, see which letters, and hand over keys; and `mail_history.lib.lua`: how a deleted topic is brought back and checked.
 - `mod_mail_accounts.lua`: which mail servers may deliver, and which notices about lost access are forged.
 - `mail_common.lib.lua`, `download`: which addresses the server connects to.
 
 ## Tests
 
-Three federated Prosody servers, one of them without a valid certificate, and clients that use OpenPGP.js, a different library from the server's. The tests need Python 3, Node.js, `openssl`, and SQLite and `lua-unbound` for Prosody. The names `a.test`, `b.test` and `c.test` and the names below them have to lead to 127.0.0.1, 127.0.0.2 and 127.0.0.3, for example through `/etc/hosts`:
-
-```
-127.0.0.1 a.test groups.a.test mail.a.test upload.a.test inside.a.test
-127.0.0.2 b.test mail.b.test keys.b.test
-127.0.0.3 c.test mail.c.test
-```
+Three federated Prosody servers, one of them without a valid certificate, and clients that use OpenPGP.js, a different library from the server's. The tests need Python 3, Node.js, `openssl`, and SQLite and `lua-unbound` for Prosody.
 
 ```sh
 cd tests/mail
@@ -104,14 +101,13 @@ python3 mail_run.py --native ../../xmpp_mail.so
 
 `--push` adds the scenario for push notifications, which needs Prosody 13. `--prosody 'command'`, `--storage internal` and names of scenarios work as in the other tests.
 
-Results on x86 with this version (23 scenarios, of which only `push` needs Prosody 13):
+Results on x86 with this version (24 scenarios, of which only `push` needs Prosody 13):
 
-- Prosody 0.12.4 with SQLite: the 22 without push
-- Prosody 0.12.4 with internal storage and nearly everything sent over HTTP (`mail_inline_limit = 200`): the 22 without push
-- Prosody 13 from the official image with SQLite, and with internal storage and nearly everything over HTTP: all 23
-- the image from the `Dockerfile`, with the library compiled in it: all 23
+- Prosody 0.12.4 with SQLite: the 23 without push
+- Prosody 0.12.4 with internal storage and nearly everything sent over HTTP (`mail_inline_limit = 200`): the 23 without push
+- Prosody 13 from the official image with SQLite, and with internal storage and nearly everything over HTTP: all 24
 
-The 29 chat and group scenarios without LiveKit still pass on 0.12.4 with SQLite.
+One of the scenarios uses a mail service without Mail History. The image from the `Dockerfile` passed with the version before Mail History became a draft of its own, and the 29 chat and group scenarios without LiveKit passed on that version, too. Neither the libraries nor the chat modules have changed since.
 
 The test client was written together with the modules from the same reading of the draft. A misreading would therefore be in both, so the first independent client is the real test.
 

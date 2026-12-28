@@ -433,7 +433,7 @@ local function get_storage(_, username)
 	});
 end
 
--- Settings and backup (section 11) -----------------------------------------------------------
+-- Settings and backup (section 10) -----------------------------------------------------------
 
 local function backup_full(needed, used)
 	return mkerr("cancel", "resource-constraint", elem("backup-full", { needed = int(needed), limit = int(backup_limit), used = int(used) }));
@@ -644,10 +644,10 @@ end
 -- Fails if the user doesn't want this. Returns what has to be done once the entry is stored.
 local function check_delivery(username, topic, record)
 	local me = username.."@"..host;
-	local start = mail.change_of(record, "start");
+	local start, continues = mail.change_of(record, "start"), record.continues;
 	local added, departure = mail.change_of(record, "add", me), mail.change_of(record, "left", me);
 	local left = left_map:get(username, topic);
-	if start and start.attr.continues and left_map:get(username, start.attr.continues) then error(refused()); end
+	if start and continues and left_map:get(username, continues) then error(refused()); end
 	if left then
 		if departure and not left.told then
 			-- The last entry, by which the user's other devices learn of the departure
@@ -692,7 +692,13 @@ local function deliver(el, stanza)
 				local settings, box, backup = get_settings(username, topic), get_box(username), false;
 				-- A copy without a letter that is replaced now
 				local old = box.by_name[name_of(topic, entry.id)];
-				if old then drop(box, old); end
+				if old then
+					local stored = item_store:get(item_key(username, topic, entry.id));
+					for from, packet in pairs(stored and stored.keys or {}) do
+						if not (entry.keys and entry.keys[from]) then entry.keys = mail.with_key(entry.keys, from, packet); end
+					end
+					drop(box, old);
+				end
 				if settings.keep == "yes" or settings.keep == "partial" then
 					backup = box.used + size_of(entry) <= backup_limit;
 					if not backup and settings.keep == "yes" then
@@ -734,7 +740,7 @@ module:hook("message/bare", function (event)
 	return true;
 end, 1);
 
--- Notice about lost access (section 12) ----------------------------------------------------------------
+-- Notice about lost access (section 11) ----------------------------------------------------------------
 
 local notices = {}; -- { [username] = true }: users with notices that were not confirmed
 
@@ -831,7 +837,7 @@ for _, kind in ipairs { "iq", "message", "presence" } do
 	end
 end
 
--- Key directory, asked on behalf of the user (section 10.6) ------------------------------------------------
+-- Key directory, asked on behalf of the user (Mail History, section 7) ------------------------------------------------
 
 local lookups = cache.new(500);
 local lookup_throttles = cache.new(1000);
@@ -851,8 +857,8 @@ local function get_service_keys(el, username)
 		lookup_throttles:set(username, t);
 	end
 	if not t:poll(1) then error(mkerr("wait", "resource-constraint", nil, "Too many requests, try again later")); end
-	return mail.send_iq("get", host, directory, elem("service-keys", { service = service })):next(function (event)
-		local reply = event.stanza:get_child("service-keys", xmlns_mail);
+	return mail.send_iq("get", host, directory, mail.history_el("service-keys", { service = service })):next(function (event)
+		local reply = event.stanza:get_child("service-keys", mail.xmlns_history);
 		if not reply or reply.attr.service ~= service then error(mkerr("cancel", "undefined-condition", nil, "The directory sent an invalid reply")); end
 		lookups:set(service.." "..directory, { time = now(), reply = st.clone(reply) });
 		return reply;
@@ -868,15 +874,17 @@ local own = {
 	["get:mailbox"] = get_mailbox, ["get:storage"] = get_storage;
 	["set:topic"] = set_topic, ["set:store"] = set_store, ["set:leave"] = set_leave;
 	["get:correspondents"] = get_correspondents, ["set:correspondents"] = set_correspondents;
-	["get:service-keys"] = get_service_keys;
 };
-for name, f in pairs(own) do
+local function hook_own(name, xmlns, f)
 	local iq_type, el_name = name:match("^(%a+):(.+)$");
-	module:hook("iq-"..iq_type.."/self/"..xmlns_mail..":"..el_name, mail.handler(function (el, _, origin)
+	module:hook("iq-"..iq_type.."/self/"..xmlns..":"..el_name, mail.handler(function (el, _, origin)
 		origin.uses_mail = true;
 		return f(el, origin.username, origin);
 	end));
 end
+for name, f in pairs(own) do hook_own(name, xmlns_mail, f); end
+hook_own("get:service-keys", mail.xmlns_history, get_service_keys);
+module:add_feature(mail.xmlns_history.."#directory");
 
 module:hook("iq/bare", function (event)
 	local stanza = event.stanza;
