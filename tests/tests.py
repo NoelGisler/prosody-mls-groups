@@ -365,7 +365,7 @@ async def test_commit_rules(who, _):
     conv = bob.bare
     to, w = alice.ds(conv)
     # a removal that the server did not propose
-    index = next(i for i, a in alice.m("members", conv=conv)["list"] if a == bob.bare)
+    index = next(i for i, a, _ in alice.m("members", conv=conv)["list"] if a == bob.bare)
     for d in (alice,):
         try:
             await d.commit(conv, rogue_remove=index)

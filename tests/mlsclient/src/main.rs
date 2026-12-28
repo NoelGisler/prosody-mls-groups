@@ -113,6 +113,7 @@ impl App {
                 Ok(json!({ "handshake": out(&cm), "group_info": gi.map(|g| out(&g)) }))
             }
             // with the signature key of the device, as for letters
+            "sign_identity" => Ok(json!({ "signature": B64.encode(self.ids[&s("identity")].sign(&b("data")?).map_err(e)?) })),
             "sign" => Ok(json!({ "signature": B64.encode(d.s.sign(&b("data")?).map_err(e)?) })),
             "forget" => { d.groups.remove(&conv).map(|mut g| g.delete(d.p.storage())); Ok(json!({})) }
             "epoch" => {
@@ -166,7 +167,7 @@ impl App {
                         if let ProcessedMessageContent::ApplicationMessage(m) = pm.into_content() { Ok(json!({ "text": String::from_utf8(m.into_bytes()).unwrap(), "aad": aad })) } else { Err("not a message".into()) }
                     }
                     "export" => Ok(json!({ "secret": B64.encode(g.export_secret(d.p.crypto(), &s("label"), &b("context")?, q["length"].as_u64().unwrap() as usize).map_err(e)?), "epoch": g.epoch().as_u64() })),
-                    "members" => Ok(json!({ "list": g.members().map(|m| json!([m.index.u32(), String::from_utf8_lossy(m.credential.serialized_content())])).collect::<Vec<_>>() })),
+                    "members" => Ok(json!({ "list": g.members().map(|m| json!([m.index.u32(), String::from_utf8_lossy(m.credential.serialized_content()), B64.encode(&m.signature_key)])).collect::<Vec<_>>() })),
                     _ => Err(format!("unknown op {op}")),
                 }
             }

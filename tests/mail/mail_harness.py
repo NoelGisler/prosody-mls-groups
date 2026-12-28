@@ -4,13 +4,13 @@ a.test (127.0.0.1) hosts mail.a.test, b.test (127.0.0.2) hosts mail.b.test. Both
 nobody trusts, so it is only known by Server Dialback. Its service is mail.xmpp.c.test, two levels
 below the domain of its users.
 """
-import asyncio, base64, hashlib, json, os, secrets, socket, ssl, subprocess, sys, urllib.request
+import asyncio, base64, datetime, hashlib, json, os, secrets, socket, ssl, subprocess, sys, urllib.request
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.keywrap import aes_key_unwrap, aes_key_wrap
 from cryptography.hazmat.primitives.hashes import SHA256
@@ -176,13 +176,17 @@ def verify(jws, typ, key):
     return payload, header
 
 
-def certificate(raw):
-    """Account, device, signature key and identity key of a valid DeviceCertificate"""
+CERTIFICATE = b"XMPP-Mail MailCertificate v1\0"
+
+
+def certificate(raw, received):
+    """Account, device, mail signature key and identity key of a valid MailCertificate"""
     n = raw[1]
     account, rest = raw[2:2 + n].decode(), raw[2 + n:]
-    device, k = rest[:16].hex(), rest[18]
-    key, identity = rest[19:19 + k], rest[19 + k:51 + k]
-    Ed25519PublicKey.from_public_bytes(identity).verify(raw[-64:], b"XMPP-MLS DeviceCertificate v1\0" + raw[:-64])
+    assert raw[0] == 1 and n < 64 and len(rest) == 16 + 32 + 32 + 8 + 64, "not a MailCertificate"
+    device, key, identity = rest[:16].hex(), rest[16:48], rest[48:80]
+    Ed25519PublicKey.from_public_bytes(identity).verify(raw[-64:], CERTIFICATE + raw[:-64])
+    assert int.from_bytes(rest[80:88], "big") <= datetime.datetime.fromisoformat(received.replace("Z", "+00:00")).timestamp() + 86400
     return account, device, key, identity
 
 
@@ -233,6 +237,7 @@ class Mail(Device):
     """A client that keeps its mail and checks what the specification tells it to check"""
     mail_keys = {}  # of the accounts; clients would hand them on by chat
     services = {}  # signing keys of the services
+    devices = {}  # MLS signature key: account and device, as in the DeviceCertificate
     stores_keys = True
 
     def handle(self, el):
@@ -248,6 +253,12 @@ class Mail(Device):
         self.pub = Device.identities[self.identity]
         self.cert = self.m("certify", identity=self.identity, account=self.bare, device=self.id)["certificate"]
         await self.iq("set", self.registration())
+        Mail.devices[self.key] = self.bare, self.id
+        # Without the identity key, a client would get this certificate by chat
+        self.mail_key = Ed25519PrivateKey.generate()
+        account = self.bare.encode()
+        tbs = bytes([1, len(account)]) + account + bytes.fromhex(self.id) + self.mail_key.public_key().public_bytes_raw() + bin_(self.pub) + (1_700_000_000).to_bytes(8, "big")
+        self.mail_cert = tbs + bin_(self.m("sign_identity", identity=self.identity, data=b64(CERTIFICATE + tbs))["signature"])
         if packages:
             await self.publish(packages)
         if first and mail:
@@ -299,7 +310,7 @@ class Mail(Device):
             await self.store_key(topic, side, e["group_id"], e["epoch"], bin_(k))
 
     def check_members(self, conv, members):
-        accounts = {a for _, a in self.m("members", conv=conv)["list"]}
+        accounts = {a for _, a, _ in self.m("members", conv=conv)["list"]}
         assert accounts <= set(members), f"{accounts} are in the group, but the members are {members}"
 
     async def follow(self, topic, side, gid, changes):
@@ -393,10 +404,13 @@ class Mail(Device):
         assert sha(key) == r.meta.get("key-hash")
         plain = AESGCM(key).decrypt(data[:12], data[12:], None)
         assert len(plain) % 2048 == 0
-        signer = lambda h: certificate(unurl(h["cert"]))[2]
+        signer = lambda h: certificate(unurl(h["cert"]), r.received)[2]
         letter, header = verify(plain.decode().rstrip(" "), "xmpp-mail-letter", signer)
-        account, _, _, identity = certificate(unurl(header["cert"]))
+        account, device, _, identity = certificate(unurl(header["cert"]), r.received)
         assert account == r.author and b64(identity) == r.identity
+        conv = self.address(r.topic, r.side)
+        if self.group_id(conv) == r.gid and self.epoch(conv) == r.epoch:
+            assert (account, device) in [Mail.devices[k] for _, _, k in self.m("members", conv=conv)["list"]]
         r.letter = ET.fromstring(letter)
         assert r.letter.get("topic") == r.topic and r.letter.get("side") == r.side and [t.get("jid") for t in r.letter.findall(T + "to")] == r.members
         r.keys = r.letter.find(T + "topic-keys")
@@ -469,9 +483,9 @@ class Mail(Device):
 
     # Writing
 
-    def seal(self, topic, text, to, change="", side=None, topic_key=bytes(32), keys="", subject="Cabin"):
-        header = lambda typ: {"alg": "Ed25519", "typ": typ, "cert": url64(bin_(self.cert))}
-        signer = lambda data: bin_(self.m("sign", data=b64(data))["signature"])
+    def seal(self, topic, text, to, change="", side=None, topic_key=bytes(32), keys="", subject="Cabin", cert=None, signer=None):
+        header = lambda typ: {"alg": "Ed25519", "typ": typ, "cert": url64(cert or self.mail_cert)}
+        signer = signer or self.mail_key.sign
         inner = f"<content xmlns='{N}' from='{self.bare}' sent='2026-12-27T20:14:05Z'><text>{escape(text)}</text></content>" if text else None
         content = f"<content>{sign(header('xmpp-mail-content'), inner.encode(), signer)}</content>" if inner else ""
         s = f" side='{side}'" if side else ""

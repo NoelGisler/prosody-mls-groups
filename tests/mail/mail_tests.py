@@ -1,6 +1,7 @@
 """The scenarios. Each uses accounts of its own, so they run at the same time."""
 import asyncio, hashlib, os, re, secrets, urllib.error
 import xml.etree.ElementTree as ET
+from cryptography.exceptions import InvalidSignature
 import mail_harness as harness
 from mail_harness import M, N, T, TM, Mail, Record, Error, b64, bin_, sha, download
 
@@ -212,6 +213,18 @@ async def test_refusals(who, _):
     await bob.fails("forbidden", "set", prepare(bob, "<start/>", both[::-1], new), new)
     # Nothing of this has left a trace
     assert [r.id for r in await alice.history(topic)] == [first.id]
+    # The server can't see how a letter is signed, but clients refuse one that is signed with the key for MLS
+    seal, mls_signer = alice.seal, lambda data: bin_(alice.m("sign", data=b64(data))["signature"])
+    for cert, signer in ((bin_(alice.cert), mls_signer), (alice.mail_cert, mls_signer)):
+        alice.seal = lambda *a: seal(*a, cert=cert, signer=signer)
+        await alice.post(topic, "Signed with the wrong key", both)
+        try:
+            await bob.reads("Signed with the wrong key")
+        except (AssertionError, InvalidSignature) as e:
+            assert "not a MailCertificate" in str(e) or isinstance(e, InvalidSignature), e
+        else:
+            raise AssertionError("accepted a wrong signature")
+    alice.seal = seal
     # Members whose account has no mail are out at once
     topic, _ = await alice.start("Hi", dave, type("X", (), {"bare": "nobody@b.test"}))
     assert alice.refused == ["nobody@b.test"] and not alice.no_device
@@ -446,6 +459,8 @@ async def test_devices(who, _):
     box = (await laptop.iq("get", f"<mailbox xmlns='{N}'/>"))[0]
     await laptop.follow(topic, None, r.gid, next(x for e in box if e.tag == T + "entry" and (x := Record(e)).id == r.id).group)
     assert (r.gid, 3) not in laptop.keys and laptop.epoch(topic) is None
+    # What it wrote before remains valid
+    assert "Three" in [x.text for x in await bob.history(topic)]
     # Somebody without any device gets the letters, but can't read them
     dave = await who("dave", "b.test").setup(packages=0)
     everybody = *all_, dave

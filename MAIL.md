@@ -80,7 +80,7 @@ Defaults are in brackets.
 
 ## Cryptography
 
-MLS is done by [OpenMLS](https://github.com/openmls/openmls) 0.10, and signing records by the Ed25519 library that OpenMLS uses. Other hashes come from Prosody, which uses OpenSSL. The server never has a key that opens a letter. It only stores keys that the clients have wrapped.
+MLS is done by [OpenMLS](https://github.com/openmls/openmls) 0.10, and signing records by the Ed25519 library that OpenMLS uses. Other hashes come from Prosody, which uses OpenSSL. The server never has a key that opens a letter, and can't see with which key a letter is signed. It only stores keys that the clients have wrapped.
 
 These rules come from the drafts, so no library covers them. They are our own code and should be reviewed by a person:
 
@@ -93,7 +93,7 @@ These rules come from the drafts, so no library covers them. They are our own co
 
 ## Tests
 
-Three federated Prosody servers, one of them without a valid certificate, and clients with OpenMLS and Python's `cryptography`. The clients check signatures, hashes and members as the draft demands. They also accept the complete example in section 15 of the draft, which was made with other software. The tests need Python 3 with `cryptography`, Rust, `openssl`, and SQLite and `lua-unbound` for Prosody.
+Three federated Prosody servers, one of them without a valid certificate, and clients with OpenMLS and Python's `cryptography`. The clients sign letters with a key of their own for mail, and check signatures, hashes and members as the draft demands. They also accept the complete example in section 15 of the draft, which was made with other software. The tests need Python 3 with `cryptography`, Rust, `openssl`, and SQLite and `lua-unbound` for Prosody.
 
 ```sh
 (cd native && cargo build --release && cp target/release/libxmpp_mls.so ../xmpp_mls.so)
