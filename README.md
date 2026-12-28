@@ -1,4 +1,4 @@
-# MLS encryption, spaces and group chats for Prosody
+# MLS encryption, spaces, group chats and mail for Prosody
 
 Server side of the draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`, 0.0.9), *Account-Based Group Chat* (`urn:xmpp:groups:1`, 0.0.8) and *Group Calls* (`urn:xmpp:group-calls:1`, 0.0.3).
 
@@ -13,6 +13,8 @@ A space has members, roles and rules, and one or more channels. Open channels ar
 | `xmpp_mls.so` | loaded by the modules | lets Prosody call OpenMLS |
 
 `mod_group_service` also uses a file from `mod_mls`, so keep both folders in the module path even on a server that only hosts groups.
+
+**Mail:** the branch `mail-topics` also contains three modules for the draft XEP *Mail Topics*. They are described in [MAIL.md](MAIL.md) and can be left out. **The way this draft combines cryptography has not been reviewed by a cryptographer**, so don't use it for anything confidential yet.
 
 Clients have to follow the same versions of these documents. This is a first version, tested only with a test client. Try it on a test server before a real one, and see "Not tested" and "Not implemented" below.
 
@@ -55,7 +57,7 @@ services:
 
 Needs Prosody 0.12 or 13 and `mod_mam`. SQL storage is advisable, because Prosody's internal storage keeps at most 10,000 archived items per account, space or private channel.
 
-1. Copy the three folders in `modules/` to a directory such as `/etc/prosody/modules`.
+1. Copy the folders `mod_mls`, `mod_account_groups` and `mod_group_service` in `modules/` to a directory such as `/etc/prosody/modules`.
 2. Build `xmpp_mls.so` as described below, and copy it to a directory such as `/usr/local/lib/prosody/`. `prosodyctl about` shows which Lua version Prosody uses. When you update, always replace the modules and the library together.
 3. Extend the configuration:
 
@@ -194,7 +196,7 @@ The test client was written together with the modules from the same reading of t
 
 ### Not tested
 
-- in this version: the Docker image and 64-bit ARM
+- in this version: the chat scenarios in the Docker image, and 64-bit ARM
 - spaces with hundreds of members
 - TLS between servers (the tests use dialback without encryption)
 - fetching objects from HTTPS addresses that a client supplies

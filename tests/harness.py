@@ -175,6 +175,7 @@ class Error(Exception):
         names = [c.tag.split("}")[1] for c in err if not c.tag.endswith("}text")]
         self.condition, self.app = names[0], names[1] if len(names) > 1 else None
         text = err.find("{*}text")
+        self.element = err
         self.app_el = next((c for c in err if c.tag.startswith("{" + M)), None)
         super().__init__(f"{self.condition}/{self.app}: {text.text if text is not None else ''}")
 
@@ -236,6 +237,9 @@ class Client:
                 elif kind == "message":
                     for h in self.on_message:
                         h(el)
+                    self.inbox.append(el)
+                    self.arrived.set()
+                elif kind == "iq":
                     self.inbox.append(el)
                     self.arrived.set()
         except (ConnectionError, asyncio.CancelledError):
