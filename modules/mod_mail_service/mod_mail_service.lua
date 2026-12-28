@@ -30,7 +30,7 @@ module:add_identity("collaboration", "mail-topics", module:get_option_string("na
 module:add_feature(xmlns_mail);
 mail.serve_blobs("/mail-topics");
 
-local restrict_creation = module:get_option("mail_service_restrict_creation", "local"); -- "local", true (admins) or false
+local restrict_creation = module:get_option("mail_service_restrict_creation", "local"); -- "local" (this server, and domains above this one), true (admins) or false
 local with_history = module:get_option_boolean("mail_service_history", true);
 local retention_days = module:get_option_number("mail_service_retention_days", 180);
 local delivery_days = module:get_option_number("mail_service_delivery_days", 30);
@@ -417,14 +417,12 @@ local function limit(what, jid, rate, period)
 end
 
 local function may_start(jid)
-	if restrict_creation == "local" then
-		local _, domain = jid_split(jid);
-		return domain == host:match("^[^.]+%.(.+)$");
-	elseif restrict_creation then
-		if module.may then return module:may(":start-topic", jid); end
-		return require "core.usermanager".is_admin(jid, host); -- Prosody 0.12
-	end
-	return true;
+	if not restrict_creation then return true; end
+	local _, domain = jid_split(jid);
+	if restrict_creation == "local" and (prosody.hosts[domain] and prosody.hosts[domain].type == "local"
+	or host:sub(-#domain - 1) == "."..domain) then return true; end
+	if module.may then return module:may(":start-topic", jid); end
+	return require "core.usermanager".is_admin(jid, host); -- Prosody 0.12
 end
 if module.default_permission then module:default_permission("prosody:admin", ":start-topic"); end
 

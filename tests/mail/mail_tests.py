@@ -84,8 +84,11 @@ async def test_limits(who, _):
     assert l.get("max-letter") == "200000" and l.get("delivery") == "30"
     d = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", "mail.a.test"))[0]
     assert {N, NH} <= {f.get("var") for f in d} and ("collaboration", "mail-topics") in [(i.get("category"), i.get("type")) for i in d]
-    items = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#items'/>", "a.test"))[0]
-    assert "mail.a.test" in [i.get("jid") for i in items]
+    # The service is found once, whether it is directly below the domain of the users or further down
+    dave = await who("dave", "c.test").setup()
+    for x, domain, service in ((alice, "a.test", "mail.a.test"), (dave, "c.test", "mail.xmpp.c.test")):
+        items = (await x.iq("get", "<query xmlns='http://jabber.org/protocol/disco#items'/>", domain))[0]
+        assert [i.get("jid") for i in items].count(service) == 1, ET.tostring(items)
     d = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", "a.test"))[0]
     assert NH + "#directory" in [f.get("var") for f in d]
     d = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", alice.bare))[0]
@@ -535,16 +538,16 @@ async def test_late_continue(who, _):
 
 
 async def test_late_without_history(who, _):
-    """mail.c.test offers Mail Topics only"""
+    """mail.xmpp.c.test offers Mail Topics only"""
     alice, bob, carol = all_ = await people(who, "c.test", "c.test", "c.test")
-    d = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", "mail.c.test"))[0]
+    d = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", "mail.xmpp.c.test"))[0]
     features = [f.get("var") for f in d]
     assert N in features and NH not in features
-    topic, first = await alice.start("One", bob, service="mail.c.test")
+    topic, first = await alice.start("One", bob, service="mail.xmpp.c.test")
     await bob.reads("One")
     three, two = bare(*all_), bare(alice, bob)
     await alice.fails("feature-not-implemented", "set", alice.post_xml(topic, "x", two, f"<objection xmlns='{NH}' entry='{first.id}'/>"), topic)
-    new = "abcdefghij0123456789@mail.c.test"
+    new = "abcdefghij0123456789@mail.xmpp.c.test"
     extra = f"<continues xmlns='{NH}' topic='{topic}' entry='{first.id}'>{first.xml(data=False)}</continues>"
     await bob.fails("feature-not-implemented", "set", bob.post_xml(new, "x", two, "<start/>", extra=extra), new)
     # Earlier letters of a running topic belong to the base
@@ -556,7 +559,7 @@ async def test_late_without_history(who, _):
     assert [x.text for x in await carol.history(topic)] == ["Two", "One"]
     # Supplying what the server has changes nothing, and nothing else is accepted
     supply = lambda e: f"<supply xmlns='{N}'>{e.xml()}</supply>"
-    _, other = await bob.start("Other", service="mail.c.test")
+    _, other = await bob.start("Other", service="mail.xmpp.c.test")
     await bob.iq("set", supply(first), topic)
     await bob.fails("not-acceptable", "set", supply(other), topic)
     # A deleted topic stays deleted, and nobody can take its address
@@ -564,7 +567,7 @@ async def test_late_without_history(who, _):
     await alice.fails("service-unavailable", "set", f"<restore xmlns='{NH}'>{r.xml(data=False)}</restore>", topic)
     await alice.fails("item-not-found", "set", alice.post_xml(topic, "x", three), topic)
     await alice.fails("conflict", "set", alice.post_xml(topic, "x", three, "<start/>"), topic, "address-taken")
-    topic, r = await alice.start("Three", bob, carol, service="mail.c.test")
+    topic, r = await alice.start("Three", bob, carol, service="mail.xmpp.c.test")
     await carol.reads("Three")
 
 
@@ -753,8 +756,8 @@ async def test_directory(who, _):
     # Only a server can register, and only over an authenticated connection
     await erin.fails("forbidden", "set", f"<register-service xmlns='{NH}'/>", "keys.b.test")
     carol = await who("carol", "c.test").setup()
-    await carol.fails("not-authorized", "set", f"<send xmlns='urn:test:mail' to='keys.b.test'><register-service xmlns='{NH}'/></send>", "mail.c.test")
-    assert len(await history("mail.c.test")) == 0
+    await carol.fails("not-authorized", "set", f"<send xmlns='urn:test:mail' to='keys.b.test'><register-service xmlns='{NH}'/></send>", "mail.xmpp.c.test")
+    assert len(await history("mail.xmpp.c.test")) == 0
 
 
 async def test_push(who, _):

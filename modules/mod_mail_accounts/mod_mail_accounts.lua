@@ -70,6 +70,27 @@ module:hook("account-disco-info", function (event)
 	if username and key_store:get(username) then reply:tag("feature", { var = xmlns_mail }):up(); end
 end);
 
+-- Clients look for a mail service in the disco#items of their server. Prosody lists only components
+-- directly below the host there. If none of them is a mail service, this adds those further down, such as
+-- mail.xmpp.example.org for example.org, or else all of this Prosody.
+module:hook("host-disco-items", function (event)
+	local below, others, listed = {}, {}, {};
+	for name, other in pairs(prosody.hosts) do
+		if other.type == "component" and other.modules and other.modules.mail_service then
+			if name:match("%.(.*)") == host then return; end
+			local context = module:context(name);
+			if not context:get_option_boolean("disco_hidden") then
+				local list = name:sub(-#host - 1) == "."..host and below or others;
+				list[#list+1] = { jid = name, name = context:get_option_string("name") };
+			end
+		end
+	end
+	for _, item in ipairs(module:get_option_array("disco_items", {})) do listed[item[1]] = true; end
+	for _, item in ipairs(below[1] and below or others) do
+		if not listed[item.jid] then event.reply:tag("item", item):up(); end
+	end
+end);
+
 local function sessions_of(username)
 	local user = bare_sessions[username.."@"..host];
 	return user and user.sessions or {};

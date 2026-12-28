@@ -2,7 +2,8 @@
 
 a.test (127.0.0.1) hosts mail.a.test, b.test (127.0.0.2) hosts mail.b.test and the key
 directory keys.b.test. Both have certificates of a test CA. c.test (127.0.0.3) has one that
-nobody trusts, so it is only known by Server Dialback.
+nobody trusts, so it is only known by Server Dialback. Its service is mail.xmpp.c.test, two levels
+below the domain of its users.
 """
 import asyncio, base64, hashlib, json, os, secrets, socket, ssl, subprocess, sys, urllib.request
 import xml.etree.ElementTree as ET
@@ -18,7 +19,7 @@ T = "{" + N + "}"
 NH = "urn:xmpp:mail-history:0"
 TH = "{" + NH + "}"
 harness.IPS.update({"a.test": "127.0.0.1", "b.test": "127.0.0.2", "c.test": "127.0.0.3"})
-NAMES = {"a.test": ["a.test", "mail.a.test", "upload.a.test", "inside.a.test"], "b.test": ["b.test", "mail.b.test", "keys.b.test"], "c.test": ["c.test", "mail.c.test"]}
+NAMES = {"a.test": ["a.test", "mail.a.test", "upload.a.test", "inside.a.test"], "b.test": ["b.test", "mail.b.test", "keys.b.test"], "c.test": ["c.test", "mail.xmpp.c.test"]}
 # The names exist only here. Prosody finds them through the file 'hosts' of each server.
 system_lookup = socket.getaddrinfo
 socket.getaddrinfo = lambda name, *a, **b: system_lookup(next((harness.IPS[h] for h, n in NAMES.items() if name in n), name), *a, **b)
@@ -54,12 +55,13 @@ class Server:
         ip, letter = harness.IPS[host], host[0]
         certs = "\n".join(f'  ["{n}"] = {{ certificate = "{root}/certs/{n}.crt", key = "{root}/certs/{n}.key" }};' for n in NAMES[host])
         tls = lambda n: f'  ssl = {{ certificate = "{root}/certs/{n}.crt", key = "{root}/certs/{n}.key" }}\n'
-        component = f'''Component "mail.{host}" "mail_service"
-  http_external_url = "https://mail.{host}:5281/"
+        service = NAMES[host][1]
+        component = f'''Component "{service}" "mail_service"
+  http_external_url = "https://{service}:5281/"
   modules_enabled = {{ "mail_test" }}
   mail_service_directories = {{ {'"keys.b.test"' if letter == "a" else ""} }}
   mail_service_history = {"false" if letter == "c" else "true"}
-{tls("mail." + host)}'''
+{tls(service)}'''
         if letter == "b":
             component += f'Component "keys.b.test" "mail_directory"\n{tls("keys.b.test")}'
         push = '"cloud_notify",' if a.push else ""
