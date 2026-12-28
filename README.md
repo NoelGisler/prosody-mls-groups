@@ -18,9 +18,9 @@ Clients have to follow the same versions of these documents. This is a first ver
 
 ## Moving from the version without spaces
 
-This version is not compatible with the earlier one (`urn:xmpp:groups:0`), and there is no conversion. Clients need the new version too. Existing groups have to be created again. One-on-one chats, devices and keys stay as they are. The data of the old groups remains in Prosody's storage, but is not used any more.
+The branch `main` contains spaces since 28 December 2026. To stay on the earlier version, use `#eb040ef592786712103b8401ac404240bde54b0f` instead of `#main` in the `Dockerfile`.
 
-Until this version is in the branch `main`, replace `#main` with `#spaces` in the `Dockerfile` to try it.
+This version is not compatible with the earlier one (`urn:xmpp:groups:0`), and there is no conversion. Clients need the new version too. Existing groups have to be created again. One-on-one chats, devices and keys stay as they are. The data of the old groups remains in Prosody's storage, but is not used any more.
 
 ## Run with Docker
 
