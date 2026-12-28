@@ -384,6 +384,10 @@ function lib.prepare(node, topic_jid, request, members, author_for, current, rep
 		end
 		p.plans[side.." "..kp_key(from, device)] = plan;
 
+		for _, item in ipairs(add) do
+			item.kp.given = item.kp.given or {};
+			item.kp.given[from], item.kp.account = true, item.account;
+		end
 		if plan.proposals[1] then
 			local el = st.stanza("proposals", { xmlns = xmlns_mls, epoch = int(plan.epoch) });
 			for _, proposal in ipairs(plan.proposals) do el:text_tag("proposal", proposal.data); end
@@ -575,6 +579,23 @@ function lib.apply(topic, outcome)
 	for _, a in ipairs(outcome.result and outcome.result.added or {}) do p.kps[side.." "..kp_key(a.account, a.device)] = nil; end
 	for name, plan in pairs(p.plans) do
 		if plan.gid == d.gid then p.plans[name] = nil; end
+	end
+end
+
+-- After a letter with a commit was refused. Its Welcome may contain any KeyPackage that the author was
+-- given for this thread, so none of them is used again, not even by others who were given the same.
+function lib.refused(node, side, author)
+	local p, used = preparation(node), {};
+	for name, kp in pairs(p.kps) do
+		if name:sub(1, #side + 1) == side.." " and kp.given and kp.given[author] then
+			used[kp.ref], p.kps[name] = true, nil;
+			p.tried[side.." "..kp.account] = "used"; -- no version, so nothing is accepted before the next preparation
+		end
+	end
+	for name, plan in pairs(p.plans) do
+		for _, proposal in ipairs(plan.proposals) do
+			if proposal.add and used[proposal.add] then p.plans[name] = nil; end
+		end
 	end
 end
 

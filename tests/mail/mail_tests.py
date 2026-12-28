@@ -471,20 +471,30 @@ async def test_groups(who, _):
     frank = await who("frank", "a.test").setup()
     new = "bcdefghijk0123456789@mail.a.test"
     both, three = bare(alice, bob), bare(*all_)
+    # Preparing again needs no other KeyPackages, unless a letter with them was refused
+    prepared = await alice.prepare(new, "<start/>", None, both)
+    count = await bob.publish(1)
+    alice.undo(new, None, prepared)
+    prepared = await alice.prepare(new, "<start/>", None, both)
+    assert await bob.publish(1) == count + 1
+    # A letter that is too large leaves nothing behind
+    xml = alice.post_xml(new, "x" * 210000, both, "<start/>", prepared=prepared, url=True)
+    await alice.fails("policy-violation", "set", xml, new)
+    await alice.fails("item-not-found", "get", f"<history xmlns='{N}'/>", new)
+    await alice.fails("conflict", "set", alice.post_xml(new, "x", both, "<start/>", prepared=prepared), new, "proposals-pending")
+    alice.undo(new, None, prepared)
+    prepared = await alice.prepare(new, "<start/>", None, both)
+    assert await bob.publish(1) == count + 1
+    alice.undo(new, None, prepared)
+    new = "cdefghijkl0123456789@mail.a.test"
     # A letter without preparation, for somebody else, or without the commit
     await alice.fails("conflict", "set", alice.post_xml(new, "x", both, "<start/>"), new, "proposals-pending")
     prepared = await alice.prepare(new, "<start/>", None, both)
     await alice.fails("conflict", "set", alice.post_xml(new, "x", three, "<start/>", prepared=prepared), new, "proposals-pending")
     alone = prepared[0].split("<commit ")[0], *prepared[1:3], 0
     await alice.fails("conflict", "set", alice.post_xml(new, "x", both, "<start/>", prepared=alone), new, "proposals-pending")
-    # Preparing again needs no other KeyPackages
-    count = await bob.publish(1)
     alice.undo(new, None, prepared)
     prepared = await alice.prepare(new, "<start/>", None, both)
-    assert await bob.publish(1) == count + 1
-    # A letter that is too large leaves nothing behind
-    await alice.fails("policy-violation", "set", alice.post_xml(new, "x" * 210000, both, "<start/>", prepared=prepared, url=True), new)
-    await alice.fails("item-not-found", "get", f"<history xmlns='{N}'/>", new)
     r = Record((await alice.iq("set", alice.post_xml(new, "One", both, "<start/>", prepared=prepared), new))[0][0])
     await alice.accepted(new, None, prepared)
     assert r.epoch == 1 and (await bob.reads("One")).id == r.id
@@ -506,6 +516,17 @@ async def test_groups(who, _):
     # Alice hasn't seen it yet. Her letter is refused, and goes out with the next attempt.
     x = await alice.post(new, "Three", both, at_once=True)
     assert alice.repeated == "stale-epoch" and x.epoch == 2 and x.number == 3
+    # The reply is lost, and others go on. The same request still gets the original reply.
+    commit, key, epoch = bob.commit(new, 2)
+    xml = post(bob, "Lost", both, commit, epoch)
+    lost = Record((await bob.iq("set", xml, new))[0][0])
+    await alice.reads("Lost")
+    commit, key, epoch = alice.commit(new, 3)
+    later = Record((await alice.iq("set", post(alice, "Later", both, commit, epoch), new))[0][0])
+    await alice.accepted(new, None, (commit,))
+    assert Record((await bob.iq("set", xml, new))[0][0]).id == lost.id and later.previous == lost.id
+    await bob.accepted(new, None, (commit,))
+    await bob.reads("Later")
     # The proposals that Alice gets are not pending for Bob
     add = f"<add jid='{carol.bare}' history='none'/>"
     prepared = await alice.prepare(new, add)
@@ -513,7 +534,7 @@ async def test_groups(who, _):
     assert bob.repeated is None
     x = Record((await alice.iq("set", alice.post_xml(new, "Five", three, add, prepared=prepared), new))[0][0])
     await alice.accepted(new, None, prepared)
-    assert (await carol.reads("Five")).id == x.id and x.epoch == 3
+    assert (await carol.reads("Five")).id == x.id and x.epoch == 5
     # A commit that adds somebody who isn't a recipient
     prepared = await alice.prepare(new, f"<add jid='{frank.bare}' history='none'/>")
     await alice.fails("conflict", "set", alice.post_xml(new, "x", three, prepared=prepared), new, "proposals-pending")

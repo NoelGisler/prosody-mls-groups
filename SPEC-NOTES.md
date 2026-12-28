@@ -19,6 +19,7 @@ The mail modules follow Mail Topics 0.0.11, which builds on MLS and settles what
 - The devices of an account are known once for the whole mail service, not for each topic, as `<devices-changed/>` comes only once. (8.3.2)
 - Proposals for a letter are kept in memory. After a restart, or if there is no MLS group, the reply to a letter is `<proposals-pending/>`, and the client prepares it again. (8.4, 8.6)
 - A commit can use any proposals that devices of the same account were given for this epoch. What counts is the result: exactly the active devices of the members, as far as there are KeyPackages. (8.6)
+- After a refused letter with a commit, no KeyPackage that its author was given for this thread is used again. These can be a few more than the Welcome contained, for example if the author had prepared another letter before. (8.4)
 - If an account server couldn't be asked, the letter goes out all the same. After the first successful delivery, the next letter has to add the devices. (8.4)
 - 'author' in an invitation is absent once the topic has delivered an entry to the account. (8.3.2)
 - A `<position/>` with 'delivered' replaces the whole list of unreadable entries. (9.5)

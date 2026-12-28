@@ -694,7 +694,7 @@ handlers["set:prepare"] = function (el, from, node)
 	end, function () return get_topic(node); end, reply);
 end
 
-handlers["set:post"] = function (el, from, node)
+local function post(el, from, node)
 	local request = parse_post(el, from);
 	limit("post", from, letters_per_minute, 60);
 	local side = request.side or "main";
@@ -733,6 +733,13 @@ handlers["set:post"] = function (el, from, node)
 		recent:set(node, topic);
 		deliver_all(topic);
 		return posted(topic, side, id, from);
+	end);
+end
+
+handlers["set:post"] = function (el, from, node)
+	return promise.resolve():next(function () return post(el, from, node); end):next(nil, function (e)
+		if el:get_child("commit", groups.xmlns) then groups.refused(node, el.attr.side or "main", from); end
+		return promise.reject(e);
 	end);
 end
 
