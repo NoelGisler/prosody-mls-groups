@@ -1,26 +1,21 @@
 -- Mail History (urn:xmpp:mail-history:0), the part of the mail service
 --
--- Lets members hand over earlier letters, and revive or continue topics. mod_mail_service
--- loads this, except with mail_service_history = false, and passes what both need in 'core'.
+-- Lets members revive a deleted topic, or continue one of another service. mod_mail_service loads this, except with mail_service_history = false, and passes what both need in 'core'.
 
-local promise = require "util.promise";
 local base64 = require "util.encodings".base64;
 local now = os.time;
 
 local host = module.host;
 local mail = module:require "mod_mail_service/mail_common";
 local xmlns_history, mkerr, bad, unknown = mail.xmlns_history, mail.error, mail.bad, mail.unknown;
-local child, each, history_el = mail.child, mail.each, mail.history_el;
+local child, history_el = mail.child, mail.history_el;
 
 return function (core)
 
 local native, keys, topics, recent, lines = core.native, core.keys, core.topics, core.recent, core.lines;
-local max_letter, max_file = core.max_letter, core.max_file;
 local get_topic, new_topic, save, new_thread, append = core.get_topic, core.new_topic, core.save, core.new_thread, core.append;
-local member_of, thread_for, visible, since_set = core.member_of, core.thread_for, core.visible, core.since_set;
-local without, same_list, members_changed = core.without, core.same_list, core.members_changed;
-local item_key, get_item, set_item = core.item_key, core.get_item, core.set_item;
-local enqueue, deliver_all = core.enqueue, core.deliver_all;
+local member_of, thread_for, without, same_list = core.member_of, core.thread_for, core.without, core.same_list;
+local add_foreign, deliver_all = core.add_foreign, core.deliver_all;
 
 module:add_feature(xmlns_history);
 
@@ -29,24 +24,6 @@ local function is_own_signature(data, signature)
 		if native.verify(key.certificate, data, signature) then return true; end
 	end
 	return false;
-end
-
--- An entry that was not created here. 'order' puts it in its place for receipts.
-local function add_foreign(topic, side, entry, held, order)
-	local thread = topic.data.threads[side];
-	local record = entry.record;
-	local missing = record.data ~= nil and not (held and held.data) or #record.files > (held and #held.files or 0);
-	set_item(topic, entry.id, {
-		record = base64.encode(entry.raw), signature = entry.signature, foreign = true;
-		data = held and held.data, files = held and held.files, keys = {};
-	});
-	if held then mail.keep(held, item_key(topic, entry.id)); end
-	thread.entries[entry.id] = {
-		prev = record.previous, part = record.part, n = record.number, order = order, author = record.author;
-		data = record.data and record.data.sha256, missing = missing or nil, since = since_set(record.members);
-	};
-	thread.wanted[entry.id] = nil;
-	if record.previous and not thread.entries[record.previous] then thread.wanted[record.previous] = order - 1; end
 end
 
 -- Requests to post ------------------------------------------------------------------------------
@@ -99,103 +76,7 @@ function extension.posted(topic, request)
 	if named and not thread.entries[named] then thread.wanted[named] = 0; end
 end
 
--- Handing over, supplying and reviving ----------------------------------------------------------
-
--- Whether there can be entries for this member that the server doesn't have
-local function is_incomplete(thread, member)
-	if not member.since then return next(thread.wanted) ~= nil; end
-	for _, entry in pairs(thread.entries) do
-		if entry.part == member.since and entry.n == 1 then return false; end
-	end
-	return true;
-end
-
-handlers["set:reseal"] = function (el, from, node)
-	local topic = get_topic(node);
-	local side = el.attr.side or "main";
-	local thread, giver = thread_for(topic, el.attr.side, from);
-	local receiver = member_of(thread, el.attr.jid);
-	if not receiver then
-		if side == "main" then error(members_changed(topic, thread)); end
-		error(unknown());
-	end
-	local list = each(el, "key", mail.xmlns_history);
-	if #list == 0 or #list > 100 then error(bad("Between 1 and 100 keys")); end
-	local packets, missing = {}, history_el("history-missing");
-	for i, key in ipairs(list) do
-		local id, packet = key.attr.entry, mail.key_packet(key);
-		if not mail.is_hash(id) or not packet then error(bad("Invalid <key/>")); end
-		local entry = thread.entries[id];
-		if entry and not (visible(entry, giver) and visible(entry, receiver)) or not entry and not is_incomplete(thread, receiver) then
-			error(unknown());
-		elseif not entry or entry.missing then
-			missing:tag("missing", { entry = id }):up();
-		elseif not entry.data then
-			error(bad("There is no letter in this entry"));
-		end
-		packets[i] = { id = id, packet = packet };
-	end
-	if missing.tags[1] then error(mkerr("modify", "conflict", missing)); end
-	local position = thread.positions[receiver.jid];
-	for _, key in ipairs(packets) do
-		local item = get_item(topic, key.id);
-		item.keys = item.keys or {};
-		item.keys[receiver.jid] = mail.with_key(item.keys[receiver.jid], from, key.packet);
-		set_item(topic, key.id, item);
-		if position and position.unreadable then
-			position.unreadable[key.id] = nil;
-			if not next(position.unreadable) then position.unreadable = nil; end
-		end
-		enqueue(thread, receiver.jid, key.id);
-	end
-	topic.data.last = now();
-	save(topic);
-	deliver_all(topic);
-	return true;
-end
-
-handlers["set:supply"] = function (el, from, node)
-	thread_for(get_topic(node), nil, from);
-	local work = promise.resolve();
-	for _, entry_el in ipairs(each(el, "entry")) do
-		local entry = mail.parse_entry(entry_el);
-		local side = entry.record.side or "main";
-		-- What is still needed of this entry: "all", "letter", or nil
-		local function needed()
-			local topic = get_topic(node);
-			local thread = thread_for(topic, entry.record.side, from);
-			local known = thread.entries[entry.id];
-			if known then return known.missing and mail.is_complete(entry) and "letter" or nil, topic, thread, known; end
-			if not thread.wanted[entry.id] then
-				error(mkerr("cancel", "not-acceptable", nil, "No entry that the server has comes after this one"));
-			end
-			return "all", topic, thread;
-		end
-		work = work:next(function ()
-			if not needed() then return; end
-			return mail.collect(entry.data, entry.files, max_letter, max_file):next(function (held)
-				local ok, what, topic, thread, known = pcall(needed);
-				if not ok or not what then
-					mail.drop(held);
-					if not ok then error(what); end
-					return;
-				end
-				if what == "letter" then
-					local item = get_item(topic, entry.id);
-					item.data, item.files = held.data, held.files;
-					set_item(topic, entry.id, item);
-					mail.keep(held, item_key(topic, entry.id));
-					known.missing = nil;
-				else
-					add_foreign(topic, side, entry, held, thread.wanted[entry.id]);
-				end
-				topic.data.last = now();
-				save(topic);
-			end);
-		end);
-	end
-	return work:next(function () return true; end);
-end
+-- Reviving ----------------------------------------------------------
 
 handlers["set:restore"] = function (el, from, node)
 	local entry_el = child(el, "entry");

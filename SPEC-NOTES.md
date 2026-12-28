@@ -14,12 +14,12 @@ Groups 0.0.8 only clarifies 0.0.7. It settles what came up while writing the spa
 
 ## Mail
 
-The mail modules follow Mail Topics 0.0.8 and Mail History 0.0.1, which settle what came up while writing them. Not obvious from the code:
+The mail modules follow Mail Topics 0.0.9 and Mail History 0.0.2, which settle what came up while writing them. Not obvious from the code:
 
-- Members, order, 'since' and owner of a continued topic come from the old record in `<continues/>`. The first new record has no 'previous'. (History 6.2)
-- A key packet that a member hands over is kept beside the others, with 'from', and never replaces one of the author or another member. (History 5.2, Topics 9.1)
+- Members, order, 'since' and owner of a continued topic come from the old record in `<continues/>`. The first new record has no 'previous'. (History 5.2)
+- A key packet that a member hands over is kept beside the others, with 'from', and never replaces one of the author or another member. (Topics 9.1, 9.7)
 - `<key-link/>` has a request of its own, because the result of an iq can have only one child. (Topics 6.7.3)
 - An error of the type 'modify' ends the delivery of an entry at once, any other that isn't named is retried. (Topics 9.1)
 - Without Mail History, only the address of a deleted topic is kept, so that nobody can start another one there. (Topics 8.7)
 
-Open: a mail service can't check the signature of another one. If somebody objects to a continued history, a dishonest member can supply the named record with a wrong signature first. Clients then ignore the objection. (History 11.1)
+Open: a mail service can't check the signature of another one. If somebody objects to a continued history, a dishonest member can supply the named record with a wrong signature first. Clients then ignore the objection. (History 10.1)

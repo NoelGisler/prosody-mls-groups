@@ -232,7 +232,7 @@ async def test_adding(who, _):
             a, b = await frank.fails("item-not-found", type_, xml % id_, topic), await frank.fails("item-not-found", type_, xml % unknown, topic)
             assert ET.tostring(a.element) == ET.tostring(b.element)
         key = harness.crypto("reseal", name=bob.bare, key=bob.threads[topic, None][0].key, to=frank.certificate)["key"]
-        await bob.fails("item-not-found", "set", f"<reseal xmlns='{NH}' jid='{frank.bare}'><key entry='{id_}'>{key}</key></reseal>", topic)
+        await bob.fails("item-not-found", "set", f"<reseal xmlns='{N}' jid='{frank.bare}'><key entry='{id_}'>{key}</key></reseal>", topic)
     # Receipts for what he can't see are left out
     await bob.iq("set", f"<position xmlns='{N}' delivered='{f.id}' read='{r.id}'/>", topic)
     p = (await frank.wait(lambda m: m.find(T + "positions") is not None, "receipt")).find(f"{T}positions/{T}position")
@@ -345,7 +345,7 @@ async def test_useless_keys(who, _):
     _, other = await carol.start("Other")
     wrong = (await carol.reads("Other")).key
     packet = harness.crypto("reseal", name=carol.bare, key=wrong, to=bob.certificate)["key"]
-    await carol.iq("set", f"<reseal xmlns='{NH}' jid='{bob.bare}'><key entry='{first.id}'>{packet}</key></reseal>", topic)
+    await carol.iq("set", f"<reseal xmlns='{N}' jid='{bob.bare}'><key entry='{first.id}'>{packet}</key></reseal>", topic)
     x = await bob.until(lambda x: x.id == first.id and len(x.keys) == 2)
     assert x.text == "Hello" and x.keys == {None: r.key, carol.bare: packet}
     assert (await bob.history(topic))[0].keys == x.keys
@@ -444,8 +444,8 @@ async def test_late_revival(who, _):
         await bob.reseal(topic, old, erin)
         raise AssertionError("letters should be missing")
     except Error as e:
-        assert e.app == "history-missing" and [m.get("entry") for m in e.element.find(TH + "history-missing")] == [x.id for x in old]
-    supply = lambda *e: f"<supply xmlns='{NH}'>{''.join(e)}</supply>"
+        assert e.app == "history-missing" and [m.get("entry") for m in e.element.find(T + "history-missing")] == [x.id for x in old]
+    supply = lambda *e: f"<supply xmlns='{N}'>{''.join(e)}</supply>"
     await bob.fails("not-acceptable", "set", supply(old[2].xml()), topic)  # only from the latest to the earliest
     false = old[1].xml(signature=False).replace(b64(old[1].raw), b64(old[1].raw.replace(b"alice", b"mallo")))
     await bob.fails("not-acceptable", "set", supply(old[0].xml(), false), topic)
@@ -502,7 +502,7 @@ async def test_late_continue(who, _):
     assert o.changes[0].tag == TH + "objection" and o.changes[0].get("entry") == last.id
     await alice.fetch()
     three, last = alice.threads[old, None][2], alice.threads[old, None][4]
-    supply = lambda *e: f"<supply xmlns='{NH}'>{''.join(e)}</supply>"
+    supply = lambda *e: f"<supply xmlns='{N}'>{''.join(e)}</supply>"
     await alice.fails("not-acceptable", "set", supply(alice.threads[old, None][1].xml()), new)
     await alice.iq("set", supply(last.xml()), new)
     h = await bob.history(new, f"from='{last.id}'")
@@ -543,20 +543,22 @@ async def test_late_without_history(who, _):
     topic, first = await alice.start("One", bob, service="mail.c.test")
     await bob.reads("One")
     three, two = bare(*all_), bare(alice, bob)
-    for to, change in ((three, f"<add jid='{carol.bare}' history='all'/>"), (two, f"<objection xmlns='{NH}' entry='{first.id}'/>")):
-        await alice.fails("feature-not-implemented", "set", alice.post_xml(topic, "x", to, change), topic)
+    await alice.fails("feature-not-implemented", "set", alice.post_xml(topic, "x", two, f"<objection xmlns='{NH}' entry='{first.id}'/>"), topic)
     new = "abcdefghij0123456789@mail.c.test"
     extra = f"<continues xmlns='{NH}' topic='{topic}' entry='{first.id}'>{first.xml(data=False)}</continues>"
     await bob.fails("feature-not-implemented", "set", bob.post_xml(new, "x", two, "<start/>", extra=extra), new)
-    r = await says(bob, topic, "Two", all_, alice, carol, change=f"<add jid='{carol.bare}' history='none'/>")
-    assert r.number == 1 and r.since == {carol.bare: r.part}
-    assert [x.id for x in await carol.history(topic)] == [r.id] and [x.id for x in await alice.history(topic)] == [r.id, first.id]
+    # Earlier letters of a running topic belong to the base
+    r = await says(bob, topic, "Two", all_, alice, carol, change=f"<add jid='{carol.bare}' history='all'/>")
+    assert r.number == 2 and r.since == {}
     await bob.fetch()
-    try:
-        await bob.reseal(topic, [bob.threads[topic, None][0]], carol)
-        raise AssertionError("should be refused")
-    except Error as e:
-        assert e.condition == "service-unavailable", e.condition
+    await bob.reseal(topic, [bob.threads[topic, None][0]], carol)
+    assert (await carol.reads("One")).id == first.id
+    assert [x.text for x in await carol.history(topic)] == ["Two", "One"]
+    # Supplying what the server has changes nothing, and nothing else is accepted
+    supply = lambda e: f"<supply xmlns='{N}'>{e.xml()}</supply>"
+    _, other = await bob.start("Other", service="mail.c.test")
+    await bob.iq("set", supply(first), topic)
+    await bob.fails("not-acceptable", "set", supply(other), topic)
     # A deleted topic stays deleted, and nobody can take its address
     await become_unknown(topic, alice)
     await alice.fails("service-unavailable", "set", f"<restore xmlns='{NH}'>{r.xml(data=False)}</restore>", topic)

@@ -1,4 +1,4 @@
--- Mail History (urn:xmpp:mail-history:0), key directory (section 7)
+-- Mail History (urn:xmpp:mail-history:0), key directory (section 6)
 --
 --   Component "keys.example.org" "mail_directory"
 --

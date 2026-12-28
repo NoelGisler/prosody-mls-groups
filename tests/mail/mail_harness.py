@@ -327,7 +327,7 @@ class Mail(Client):
     async def reseal(self, topic, records, receiver, side=None):
         keys = "".join(f"<key entry='{r.id}'>{crypto('reseal', name=self.bare, key=r.key, to=receiver.certificate)['key']}</key>" for r in records)
         s = f" side='{side}'" if side else ""
-        return await self.iq("set", f"<reseal xmlns='{NH}' jid='{receiver.bare}'{s}>{keys}</reseal>", topic)
+        return await self.iq("set", f"<reseal xmlns='{N}' jid='{receiver.bare}'{s}>{keys}</reseal>", topic)
 
     async def history(self, topic, attr=""):
         r = [Record(e) for e in (await self.iq("get", f"<history xmlns='{N}' {attr}/>", topic))[0]]

@@ -837,7 +837,7 @@ for _, kind in ipairs { "iq", "message", "presence" } do
 	end
 end
 
--- Key directory, asked on behalf of the user (Mail History, section 7) ------------------------------------------------
+-- Key directory, asked on behalf of the user (Mail History, section 6) ------------------------------------------------
 
 local lookups = cache.new(500);
 local lookup_throttles = cache.new(1000);

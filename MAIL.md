@@ -2,10 +2,10 @@
 
 Server side of two draft XEPs:
 
-- *Mail Topics* (`urn:xmpp:mail-topics:0`, 0.0.8): formatted, end-to-end encrypted letters that belong to a topic.
-- *Mail History* (`urn:xmpp:mail-history:0`, 0.0.1), optional: members can give earlier letters to somebody else, and continue a topic after its server has deleted it or is gone. `mail_service_history = false` switches it off. Mail works without it.
+- *Mail Topics* (`urn:xmpp:mail-topics:0`, 0.0.9): formatted, end-to-end encrypted letters that belong to a topic. New members can get the earlier letters.
+- *Mail History* (`urn:xmpp:mail-history:0`, 0.0.2), optional: members can continue a topic with its history after its server has deleted it or is gone. `mail_service_history = false` switches it off. Mail works without it.
 
-> **Not reviewed by a cryptographer.** The algorithms come from OpenPGP (RFC 9580) and are done by an established library. How the drafts combine them has not been checked by an expert. Don't rely on it for anything confidential before that has happened. The drafts list what has to be reviewed, in section 17.5 of Mail Topics and 11.3 of Mail History.
+> **Not reviewed by a cryptographer.** The algorithms come from OpenPGP (RFC 9580) and are done by an established library. How the drafts combine them has not been checked by an expert. Don't rely on it for anything confidential before that has happened. The drafts list what has to be reviewed, in section 17.5 of Mail Topics and 10.3 of Mail History.
 
 This is a first version, tested only with a test client. The drafts may still change in a way that makes existing mail unusable.
 
@@ -107,7 +107,7 @@ Results on x86 with this version (24 scenarios, of which only `push` needs Proso
 - Prosody 0.12.4 with internal storage and nearly everything sent over HTTP (`mail_inline_limit = 200`): the 23 without push
 - Prosody 13 from the official image with SQLite, and with internal storage and nearly everything over HTTP: all 24
 
-One of the scenarios uses a mail service without Mail History. The image from the `Dockerfile` passed with the version before Mail History became a draft of its own, and the 29 chat and group scenarios without LiveKit passed on that version, too. Neither the libraries nor the chat modules have changed since.
+One of the scenarios uses a mail service without Mail History. The image from the `Dockerfile` passed with the version before the draft was split, and the 29 chat and group scenarios without LiveKit passed on that version, too. Neither the libraries nor the chat modules have changed since.
 
 The test client was written together with the modules from the same reading of the draft. A misreading would therefore be in both, so the first independent client is the real test.
 
