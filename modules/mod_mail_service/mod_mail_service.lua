@@ -771,6 +771,49 @@ handlers["set:reseal"] = function (el, from, node)
 	return true;
 end
 
+local asked = cache.new(20000); -- when a member has asked for an entry
+
+handlers["set:wanted"] = function (el, from, node)
+	limit("wanted", from, 60, 60);
+	local topic = get_topic(node);
+	local side = el.attr.side;
+	local thread, member = thread_for(topic, side, from);
+	local list = each(el, "missing");
+	if #list == 0 or #list > 100 then error(bad("Between 1 and 100 entries")); end
+	-- An entry that the server doesn't know can only exist before those that it has
+	local function entitled(id, to)
+		local entry = thread.entries[id];
+		if entry then return visible(entry, to); end
+		return is_incomplete(thread, to);
+	end
+	local ids = {};
+	for _, missing in ipairs(list) do
+		local id = missing.attr.entry;
+		if not mail.is_hash(id) then error(bad("Invalid <missing/>")); end
+		if not entitled(id, member) then error(unknown()); end
+		if thread.entries[id] and not thread.entries[id].data then error(bad("There is no letter in this entry")); end
+		ids[#ids+1] = id;
+	end
+	local new = {};
+	for _, id in ipairs(ids) do
+		local name = node.." "..(side or "main").." "..from.." "..id;
+		if now() - (asked:get(name) or 0) >= 86400 then
+			asked:set(name, now());
+			new[#new+1] = id;
+		end
+	end
+	for _, other in ipairs(thread.members) do
+		local wanted = elem("wanted", { jid = from, side = side });
+		for _, id in ipairs(new) do
+			if entitled(id, other) then wanted:tag("missing", { entry = id }):up(); end
+		end
+		if other.jid ~= from and wanted.tags[1] then
+			module:send(st.message({ type = "headline", from = topic.jid, to = other.jid }):add_child(wanted));
+		end
+	end
+	return true;
+end
+
 handlers["set:supply"] = function (el, from, node)
 	thread_for(get_topic(node), nil, from);
 	local work = promise.resolve();

@@ -76,6 +76,20 @@ async def test_private_data(who, _):
     await alice.iq("set", put(2, b"two"))
     p = (await get())[0]
     assert p.get("version") == "2" and bin_(p.text) == b"two"
+    # Other devices learn of it, also those that were not connected, and also after the retention time
+    laptop = await who("alice", "a.test", "laptop").setup(False)
+    versions = lambda: [(i.get("version"), i.text) for i in laptop.items if i.tag == T + "private"]
+    await laptop.fetch()
+    assert versions() == [("2", None)]
+    await alice.iq("set", put(3, b"three"))
+    await laptop.wait(lambda m: m.find(T + "new") is not None, "announcement")
+    await laptop.fetch()
+    assert versions() == [("2", None), ("3", None)]
+    await asyncio.sleep(2.2)
+    await alice.run_tasks("a.test")
+    laptop.cursor, laptop.items = None, []
+    await laptop.fetch()
+    assert versions() == [("3", None)]
 
 
 async def test_limits(who, _):
@@ -327,6 +341,48 @@ async def test_receipts(who, _):
     await bob.fails("item-not-found", "set", f"<position xmlns='{N}' read='{sha(b'x')}'/>", topic)
 
 
+async def test_asking(who, _):
+    """A member asks the others for letters"""
+    all_ = alice, bob, carol = await people(who, "a.test", "b.test", "a.test")
+    frank = await who("frank", "a.test").setup()
+    topic, first = await alice.start("One", bob, carol)
+    second = await says(alice, topic, "Two", all_, bob, carol)
+    s = side_id()
+    side = await alice.post(topic, "Side", bare(alice, bob), "<start/>", s)
+    r = await says(alice, topic, "Frank", (*all_, frank), frank, change=f"<add jid='{frank.bare}' history='none'/>")
+    phone2 = await who("alice", "a.test", "laptop").setup(False)
+    ask = lambda *ids, attr="": f"<wanted xmlns='{N}'{attr}>{''.join(f"<missing entry='{i}'/>" for i in ids)}</wanted>"
+    asked = lambda m: m.find(T + "wanted")
+
+    async def hears(client):
+        w = asked(await client.wait(lambda m: asked(m) is not None, "request for letters"))
+        return w.get("jid"), w.get("side"), [m.get("entry") for m in w]
+    assert len(await bob.iq("set", ask(first.id, r.id), topic)) == 0
+    for x in (alice, phone2, carol):
+        assert await hears(x) == (bob.bare, None, [first.id, r.id])
+    assert await hears(frank) == (bob.bare, None, [r.id])  # knows nothing of the first
+    # Only once a day for each entry and member
+    await bob.iq("set", ask(first.id), topic)
+    await bob.iq("set", ask(first.id, second.id), topic)
+    assert await hears(alice) == (bob.bare, None, [second.id])
+    await carol.iq("set", ask(first.id), topic)
+    assert await hears(alice) == (carol.bare, None, [first.id])
+    # In a side thread, only its participants
+    await bob.iq("set", ask(side.id, attr=f" side='{s}'"), topic)
+    assert await hears(alice) == (bob.bare, s, [side.id])
+    # What a member isn't entitled to, or what doesn't exist, spoils the whole request
+    for x, xml in ((frank, ask(r.id, first.id)), (carol, ask(side.id)), (carol, ask(side.id, attr=f" side='{s}'")), (bob, ask(sha(b"x")))):
+        await x.fails("item-not-found", "set", xml, topic)
+    outsider = await who("dave", "a.test").setup()
+    await outsider.fails("item-not-found", "set", ask(first.id), topic)
+    await bob.fails("bad-request", "set", ask(), topic)
+    await bob.fails("bad-request", "set", ask(*[first.id] * 101), topic)
+    await bob.iq("get", f"<history xmlns='{N}'/>", topic)
+    await asyncio.sleep(0.5)
+    left = {x.bare: [ET.tostring(m) for m in x.inbox if asked(m) is not None and asked(m).get("jid") != bob.bare] for x in (alice, frank, bob)}
+    assert not left[alice.bare] and not left[frank.bare] and len(left[bob.bare]) == 1, left  # Bob has heard Carol
+
+
 async def test_missing_certificate(who, _):
     alice, bob = await people(who, "a.test", "b.test")
     kept = Mail.certificates.pop(bob.bare)
@@ -443,6 +499,10 @@ async def test_late_revival(who, _):
     r = await says(bob, topic, "Erin", (*three, erin), erin, change=f"<add jid='{erin.bare}' history='all'/>")
     await bob.fetch()
     old = [x for x in bob.threads[topic, None] if x.number <= last.number][::-1]
+    # Erin asks for them. The server has only the record of the last one, and passes on what it doesn't know at all.
+    await erin.iq("set", f"<wanted xmlns='{N}'>{''.join(f"<missing entry='{x.id}'/>" for x in old)}</wanted>", topic)
+    w = await bob.wait(lambda m: m.find(T + "wanted") is not None, "request for letters")
+    assert [m.get("entry") for m in w.find(T + "wanted")] == [x.id for x in old] and w.find(T + "wanted").get("jid") == erin.bare
     try:
         await bob.reseal(topic, old, erin)
         raise AssertionError("letters should be missing")

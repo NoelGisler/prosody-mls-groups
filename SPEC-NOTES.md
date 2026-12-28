@@ -14,7 +14,7 @@ Groups 0.0.8 only clarifies 0.0.7. It settles what came up while writing the spa
 
 ## Mail
 
-The mail modules follow Mail Topics 0.0.9 and Mail History 0.0.2, which settle what came up while writing them. Not obvious from the code:
+The mail modules follow Mail Topics 0.0.10 and Mail History 0.0.2, which settle what came up while writing them. Not obvious from the code:
 
 - Members, order, 'since' and owner of a continued topic come from the old record in `<continues/>`. The first new record has no 'previous'. (History 5.2)
 - A key packet that a member hands over is kept beside the others, with 'from', and never replaces one of the author or another member. (Topics 9.1, 9.7)

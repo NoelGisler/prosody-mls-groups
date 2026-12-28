@@ -129,7 +129,7 @@ end
 
 local function certificate_element(certificate) return elem("certificate"):text(certificate); end
 
-local notify_correspondents; -- defined below
+local notify_correspondents, note_private; -- defined below
 
 local function set_keys(el, username, origin)
 	local data = read(key_store, username);
@@ -222,6 +222,7 @@ local function set_private(el, username)
 	local data = read(private_store, username);
 	if version ~= (data and data.version or 0) + 1 then error(mkerr("cancel", "conflict", nil, "Another version is stored")); end
 	must("the private data of "..username, private_store:set(username, { version = version, data = base64.encode(raw) }));
+	note_private(username);
 	return true;
 end
 
@@ -231,12 +232,18 @@ end
 --   kind = "entry": topic, id, time, size, side, prev, first (nothing before it is missing),
 --                   missing (it has no letter), backup (it is kept)
 --   kind = "topic": topic (its settings, always the current ones)
+--   kind = "private": the version of the private data, always the current one
 --   kind = "lost":  account, stamp, time
 
 local boxes = setmetatable({}, { __mode = "v" }); -- one object for each user
 local recent = cache.new(module:get_option_number("mail_cache_size", 200));
 
 local function name_of(topic, id) return id and topic.." "..id or topic; end
+
+-- Of what there is only once in a mailbox. Addresses of topics contain an @, so they can't be mistaken for "private".
+local function name_of_item(item)
+	return item.topic and name_of(item.topic, item.id) or item.kind == "private" and "private" or nil;
+end
 
 -- Name of an entry in the store, and as the owner of files
 local function item_key(username, topic, id)
@@ -253,7 +260,8 @@ local function get_box(username)
 			box.items[cursor] = item;
 			box.list[#box.list+1] = cursor;
 			box.cursor = math.max(box.cursor, cursor);
-			if item.topic then box.by_name[name_of(item.topic, item.id)] = cursor; end
+			local name = name_of_item(item);
+			if name then box.by_name[name] = cursor; end
 			if item.backup then box.used = box.used + item.size; end
 		end
 		table.sort(box.list);
@@ -276,7 +284,8 @@ local function unlist(box, cursor)
 	local item = box.items[cursor];
 	index_map:set(box.username, int(cursor), nil);
 	box.items[cursor] = nil;
-	if item.topic then box.by_name[name_of(item.topic, item.id)] = nil; end
+	local name = name_of_item(item);
+	if name then box.by_name[name] = nil; end
 	if item.backup then box.used = box.used - item.size; end
 	for i, c in ipairs(box.list) do
 		if c == cursor then table.remove(box.list, i); break; end
@@ -284,7 +293,7 @@ local function unlist(box, cursor)
 end
 
 local function add(box, item)
-	local name = item.topic and name_of(item.topic, item.id);
+	local name = name_of_item(item);
 	local old = name and box.by_name[name];
 	local cursor = box.cursor + 1;
 	box.items[cursor] = item;
@@ -311,6 +320,13 @@ local function announce(username, box, quiet)
 		if not connected[identifier] then services[identifier] = service; end
 	end
 	if next(services) then module:fire_event("cloud-notify-ping", { user = username, push_services = services }); end
+end
+
+-- After a change of the private data, so that the user's other devices learn of it
+function note_private(username)
+	local box = get_box(username);
+	add(box, { kind = "private" });
+	announce(username, box, true);
 end
 
 local function get_settings(username, topic) return settings_map:get(username, topic) or {}; end
@@ -430,6 +446,9 @@ local function get_mailbox(el, username)
 				end
 			elseif item.kind == "topic" then
 				el_item = topic_element(username, item.topic);
+			elseif item.kind == "private" then
+				local data = read(private_store, username);
+				el_item = data and st.stanza("private", { version = int(data.version) });
 			else
 				el_item = st.stanza("access-lost", { account = item.account, stamp = item.stamp });
 			end
@@ -574,7 +593,7 @@ local function set_store(el, username)
 	end);
 end
 
--- Leaving and blocking (sections 8.6 and 8.7) ---------------------------------------------------
+-- Leaving and blocking (sections 8.8 and 8.9) ---------------------------------------------------
 
 local leaving = {}; -- { ["user topic"] = { username, topic } }: what a topic has not confirmed yet
 
@@ -743,11 +762,10 @@ local function deliver(el, stanza)
 	return work:next(function () return true; end);
 end
 
--- Receipts go to all connected clients and are not stored
+-- Receipts, and requests of other members for letters, go to all connected clients and are not stored
 module:hook("message/bare", function (event)
 	local stanza = event.stanza;
-	local positions = stanza:get_child("positions", xmlns_mail);
-	if not positions or stanza.attr.type ~= "headline" then return; end
+	if not (stanza:get_child("positions", xmlns_mail) or stanza:get_child("wanted", xmlns_mail)) or stanza.attr.type ~= "headline" then return; end
 	local username, topic = jid_split(stanza.attr.to), stanza.attr.from;
 	if mail.is_account(topic) and not left_map:get(username, topic) then
 		for _, session in pairs(sessions_of(username)) do
@@ -935,7 +953,7 @@ module:daily("Delete old mail", function ()
 		local box, old = get_box(username), {};
 		for _, cursor in ipairs(box.list) do
 			local item = box.items[cursor];
-			if item.kind ~= "topic" and not item.backup and now() - item.time > retention_days * 86400 and (unfetched == "delete" or cursor <= box.fetched) then
+			if item.kind ~= "topic" and item.kind ~= "private" and not item.backup and now() - item.time > retention_days * 86400 and (unfetched == "delete" or cursor <= box.fetched) then
 				old[#old+1] = cursor;
 			end
 		end
