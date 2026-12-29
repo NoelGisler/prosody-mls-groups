@@ -1,7 +1,7 @@
 -- Mail Topics (urn:xmpp:mail-topics:1), the user's own server
 --
 -- Keeps the wrapped keys, the mailbox, the settings and the backup of its users, leaves topics
--- for them, and tells their correspondents if one of them has lost all access.
+-- for them, and tells the authors of waiting letters if one of them has lost all access.
 -- Load it on a VirtualHost. It needs mod_mls there, which knows the user's devices. The topics are hosted by mod_mail_service, here or elsewhere.
 
 local st = require "util.stanza";
@@ -56,11 +56,11 @@ local member_store = module:open_store("mail1_member"); -- by user: { [topic] = 
 local member_map = module:open_store("mail1_member", "map");
 local left_store = module:open_store("mail1_left"); -- by user: { [topic] = { time, block, pending, told } }
 local left_map = module:open_store("mail1_left", "map");
-local author_store = module:open_store("mail1_correspondents"); -- by user: { [jid] = true }
-local author_map = module:open_store("mail1_correspondents", "map");
+local account_store = module:open_store("mail1_account"); -- { enabled, lost (the identity reset that was announced) }
+local old_author_store = module:open_store("mail1_correspondents"); -- no longer kept, emptied at the start
 local notice_store = module:open_store("mail1_notices"); -- by user: { time, stamp, to = { [jid] = true } }
 
-local all_stores = { key_store, topic_key_store, private_store, meta_store, index_store, settings_store, member_store, left_store, author_store, notice_store };
+local all_stores = { key_store, topic_key_store, private_store, meta_store, index_store, settings_store, member_store, left_store, old_author_store, notice_store, account_store };
 
 local function must(what, ok, err)
 	if not ok then error("Could not store "..what..": "..tostring(err)); end
@@ -72,10 +72,17 @@ local function read(store, username)
 	return data;
 end
 
+-- Whether mail is turned on (section 6.3). Accounts that had a mail key before this could be told have it.
+local function is_enabled(username)
+	local data = read(account_store, username);
+	if data then return data.enabled; end
+	return read(key_store, username) ~= nil;
+end
+
 module:hook("account-disco-info", function (event)
 	local reply = event.reply or event.stanza;
 	local username = jid_split(reply.attr.from);
-	if username and key_store:get(username) then reply:tag("feature", { var = xmlns_mail }):up(); end
+	if username and is_enabled(username) then reply:tag("feature", { var = xmlns_mail }):up(); end
 end);
 
 -- Clients look for a mail service in the disco#items of their server. Prosody lists only components
@@ -118,7 +125,7 @@ end
 
 -- The mail key (section 6) ------------------------------------------------------------------
 
-local notify_correspondents, note_private, forget_all_keys; -- defined below
+local note_private, forget_all_keys; -- defined below
 
 local function get_mail_key(_, username)
 	local data = read(key_store, username);
@@ -150,7 +157,6 @@ local function set_mail_key(el, username, origin)
 		tell_sessions(username, elem("mail-key", { id = id }), origin);
 		if replace == "lost" then
 			forget_all_keys(username);
-			notify_correspondents(username);
 		end
 	end
 	return true;
@@ -404,7 +410,7 @@ local function store_entry(username, topic, entry, held, backup)
 		if member.jid == me and member.since == record.part and record.number == 1 then first = true; end
 	end
 	add(get_box(username), {
-		kind = "entry", topic = topic, id = entry.id, side = record.side, time = now(), size = size_of(entry), prev = record.previous;
+		kind = "entry", topic = topic, id = entry.id, author = record.data and record.author ~= me and record.author or nil, side = record.side, time = now(), size = size_of(entry), prev = record.previous;
 		key = record.data and record.group and record.epoch and key_name(record.group, record.epoch) or nil;
 		first = first or nil, missing = record.data and not held.data or nil, backup = backup or nil;
 	});
@@ -729,7 +735,7 @@ local function invitation(el, stanza)
 	local claim = el:get_child("claim", xmlns_mls);
 	if not mail.is_account(topic) or not claim or author and not mail.is_account(author) then error(bad("Invalid <invitation/>")); end
 	local left = left_map:get(username, topic);
-	if not read(key_store, username) or left and (left.block or not author) then error(unknown()); end
+	if not is_enabled(username) or left and (left.block or not author) then error(unknown()); end
 	if author then
 		if has_blocked(username, author) then error(unknown()); end
 		local name = username.." "..topic.." "..author;
@@ -788,7 +794,7 @@ local arriving = {}; -- entries whose files are being fetched
 local function deliver(el, stanza)
 	local username, topic = jid_split(stanza.attr.to), stanza.attr.from;
 	if not mail.is_account(topic) then error(refused()); end
-	if not read(key_store, username) then error(unknown()); end
+	if not is_enabled(username) then error(unknown()); end
 	local work = promise.resolve();
 	for _, entry_el in ipairs(each(el, "entry")) do
 		local entry = mail.parse_entry(entry_el);
@@ -822,9 +828,6 @@ local function deliver(el, stanza)
 					end
 				end
 				store_entry(username, topic, entry, held, backup);
-				if entry.data and record.author and record.author ~= me and mail.is_account(record.author) then
-					author_map:set(username, record.author, true);
-				end
 				note_member(username, topic, record);
 				after();
 				announce(username, box, settings.muted or record.author == me);
@@ -883,11 +886,20 @@ local function send_notices(username)
 	end
 end
 
-function notify_correspondents(username)
+-- The authors of the letters that are still in the mailbox. No list of them is kept.
+local function authors_of_mailbox(username)
+	local authors = {};
+	for _, item in pairs(get_box(username).items) do
+		if item.kind == "entry" and item.author and mail.is_account(item.author) then authors[item.author] = true; end
+	end
+	return authors;
+end
+
+local function notify_authors(username)
 	local last = notice_store:get(username);
 	if last and now() - last.time < 86400 then return; end -- at most one a day
 	local to = {};
-	for jid in pairs(author_store:get(username) or {}) do
+	for jid in pairs(authors_of_mailbox(username)) do
 		if not has_blocked(username, jid) then to[jid] = true; end
 	end
 	must("the notices of "..username, notice_store:set(username, { time = now(), stamp = datetime.datetime(), to = to }));
@@ -903,7 +915,7 @@ local function receive_lost(el, stanza, origin)
 		error(mkerr("auth", "forbidden"));
 	end
 	if not datetime.parse(stamp or "") then error(bad("Invalid 'stamp'")); end
-	if not read(key_store, username) then error(unknown()); end
+	if not is_enabled(username) then error(unknown()); end
 	local box = get_box(username);
 	for _, item in pairs(box.items) do
 		if item.kind == "lost" and item.account == account and now() - item.time < 86400 then return true; end
@@ -913,21 +925,26 @@ local function receive_lost(el, stanza, origin)
 	return true;
 end
 
-local function get_correspondents(_, username)
-	local reply = elem("correspondents");
-	local list = {};
-	for jid in pairs(read(author_store, username) or {}) do list[#list+1] = jid; end
-	table.sort(list);
-	for _, jid in ipairs(list) do reply:tag("correspondent", { jid = jid }):up(); end
-	return reply;
+local function get_account(_, username)
+	return elem("account", { enabled = is_enabled(username) and "true" or "false" });
 end
 
-local function set_correspondents(el, username)
-	for _, forget in ipairs(each(el, "forget")) do
-		local jid = jid_prep(forget.attr.jid);
-		if not jid then error(bad("Invalid 'jid'")); end
-		author_map:set(username, jid, nil);
+local function set_account(el, username)
+	local enabled, lost = el.attr.enabled, el.attr.lost;
+	if enabled ~= "true" and enabled ~= "false" then error(bad("Invalid 'enabled'")); end
+	if lost and lost ~= "true" then error(bad("Invalid 'lost'")); end
+	local data = read(account_store, username) or {};
+	if lost then
+		-- Only once for each new identity key, and only soon after it
+		local reset = module:fire_event("mls-identity-reset", { username = username });
+		if not reset or now() - reset > 30 * 86400 or data.lost == reset then
+			error(mkerr("cancel", "not-allowed", nil, "There is no new identity key to announce"));
+		end
+		data.lost = reset;
+		notify_authors(username);
 	end
+	data.enabled = enabled == "true";
+	must("the mail account of "..username, account_store:set(username, data));
 	return true;
 end
 
@@ -960,7 +977,7 @@ local own = {
 	["get:private"] = get_private, ["set:private"] = set_private;
 	["get:mailbox"] = get_mailbox, ["get:storage"] = get_storage;
 	["set:topic"] = set_topic, ["set:store"] = set_store, ["set:leave"] = set_leave;
-	["get:correspondents"] = get_correspondents, ["set:correspondents"] = set_correspondents;
+	["get:account"] = get_account, ["set:account"] = set_account;
 };
 for name, f in pairs(own) do
 	local iq_type, el_name = name:match("^(%a+):(.+)$");
@@ -1024,6 +1041,7 @@ module:hourly("Repeat mail departures and notices", function ()
 end);
 
 module:add_timer(module:get_option_number("mail_startup_delay", 10), function ()
+	for _, username in ipairs(users_of(old_author_store)) do old_author_store:set(username, nil); end
 	for _, username in ipairs(users_of(left_store)) do
 		for topic, left in pairs(left_store:get(username) or {}) do
 			if left.pending then send_leave(username, topic); end

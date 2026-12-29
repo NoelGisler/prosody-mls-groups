@@ -92,7 +92,7 @@ end
 --   last      ID of the last record
 --   entries   { [ID] = { prev, part, n, order, author, data (hash of the letter), since = { [part] = true } } }
 --   owed      { [ID] = { [jid] = true } } letters that we lack, and who was added with a right to them since
---   positions { [jid] = { delivered, read, undelivered, unreadable = { [ID] = true } } }
+--   positions { [jid] = { version, gid, epoch, data (the encrypted receipt), undelivered } }
 --   out       { [jid] = { { id, time, what }, ..., tries } } what has not been delivered yet. 'what' as in mail.entry_element.
 --   mls       see mail_groups.lib.lua
 
@@ -218,25 +218,33 @@ end
 
 -- Receipts ---------------------------------------------------------------------------
 
+local function epoch_visible(thread, position, member)
+	local key = position.gid.." "..int(position.epoch);
+	for _, entry in pairs(thread.entries) do
+		if entry.key == key and visible(entry, member) then return true; end
+	end
+	return false;
+end
+
 local function position_element(thread, jid, viewer)
 	local position = thread.positions[jid];
 	if not position then return nil; end
-	local el = st.stanza("position", { jid = jid });
-	for _, name in ipairs { "delivered", "read" } do
-		if visible(thread.entries[position[name]], viewer) then el.attr[name] = position[name]; end
+	local el = elem("position", { jid = jid });
+	-- A member with 'since' has no key for epochs from before
+	if position.data and (not viewer.since or epoch_visible(thread, position, viewer)) then
+		el.attr.version, el.attr["group-id"], el.attr.epoch = int(position.version), position.gid, int(position.epoch);
+		el:text(position.data);
 	end
 	if visible(thread.entries[position.undelivered], viewer) then el.attr.undelivered = "true"; end
-	for id in pairs(position.unreadable or {}) do
-		if visible(thread.entries[id], viewer) then el:tag("unreadable", { entry = id }):up(); end
-	end
-	if not (el.attr.delivered or el.attr.read or el.attr.undelivered or el.tags[1]) then return nil; end
+	if not (el.attr.version or el.attr.undelivered) then return nil; end
 	return el;
 end
 
+-- Including the member who has reported, whose other devices need the version
 local function tell_position(topic, side, jid)
 	local thread = topic.data.threads[side];
 	for _, member in ipairs(thread.members) do
-		local position = member.jid ~= jid and position_element(thread, jid, member);
+		local position = position_element(thread, jid, member);
 		if position then
 			module:send(st.message({ type = "headline", from = topic.jid, to = member.jid })
 				:add_child(elem("positions", { side = side ~= "main" and side or nil }):add_child(position)));
@@ -370,6 +378,7 @@ local function append(topic, side, what)
 	thread.entries[id] = {
 		prev = thread.last, part = part, n = number, order = thread.order, author = what.author;
 		data = letter and held.data.sha256 or nil, since = since_set(thread.members);
+		key = letter and what.mls.state.gid.." "..int(what.mls.state.epoch) or nil;
 	};
 	thread.last, thread.part, thread.number, thread.received = id, part, number, received;
 	for _, member in ipairs(thread.members) do enqueue(thread, member.jid, id); end
@@ -776,40 +785,27 @@ handlers["get:history"] = function (el, from, node)
 	return reply;
 end
 
+-- The receipt is encrypted (section 9.5). The service can only count the versions.
+local receipt_sizes = {};
+for _, size in ipairs { 512, 1024, 2048, 4096, 8192, 16384 } do receipt_sizes[12 + size + 16] = true; end
+
 handlers["set:position"] = function (el, from, node)
 	local topic = get_topic(node);
 	local thread, member = thread_for(topic, el.attr.side, from);
-	local position = thread.positions[from] or {};
-	local changed = false;
-	for _, name in ipairs { "delivered", "read" } do
-		local id = el.attr[name];
-		if id then
-			local entry, known = thread.entries[id], thread.entries[position[name]];
-			if not visible(entry, member) then error(unknown()); end
-			if not known or entry.order > known.order then
-				position[name], changed = id, true;
-			end
-		end
+	local version, epoch = tonumber(el.attr.version), tonumber(el.attr.epoch);
+	local gid = el.attr["group-id"] and mail.canonical(el.attr["group-id"]);
+	local data = mail.decode(el:get_text());
+	if not version or version < 1 or version % 1 ~= 0 or not epoch or epoch < 0 or epoch % 1 ~= 0
+	or not gid or not data or not receipt_sizes[#data] then
+		error(bad("Invalid receipt"));
 	end
-	local unreadable = {};
-	for _, u in ipairs(each(el, "unreadable")) do
-		if not visible(thread.entries[u.attr.entry], member) then error(unknown()); end
-		unreadable[u.attr.entry] = true;
+	local old = thread.positions[from];
+	if version ~= (old and old.version or 0) + 1 then
+		error(mkerr("cancel", "conflict", old and position_element(thread, from, member)));
 	end
-	-- With 'delivered', the list is complete and replaces the earlier one
-	for id in pairs(el.attr.delivered and position.unreadable or {}) do changed = changed or not unreadable[id]; end
-	if not el.attr.delivered then
-		for id in pairs(position.unreadable or {}) do unreadable[id] = true; end
-	end
-	for id in pairs(unreadable) do changed = changed or not (position.unreadable and position.unreadable[id]); end
-	position.unreadable = next(unreadable) and unreadable or nil;
-	local delivered, undelivered = thread.entries[position.delivered], thread.entries[position.undelivered];
-	if delivered and undelivered and delivered.order >= undelivered.order then position.undelivered, changed = nil, true; end
-	if changed then
-		thread.positions[from] = position;
-		save_soon(topic);
-		tell_position(topic, el.attr.side or "main", from);
-	end
+	thread.positions[from] = { version = version, gid = gid, epoch = epoch, data = base64.encode(data) };
+	save_soon(topic);
+	tell_position(topic, el.attr.side or "main", from);
 	return true;
 end
 

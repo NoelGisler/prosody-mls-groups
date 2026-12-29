@@ -6,7 +6,7 @@ A space has members, roles and rules, and one or more channels. Open channels ar
 
 | Module | Where it is loaded | What it does |
 |---|---|---|
-| `mod_mls` | user host | devices, linking, recovery data, KeyPackages, encrypted one-on-one chats |
+| `mod_mls` | user host | devices, linking, KeyPackages, encrypted one-on-one chats |
 | `mod_account_groups` | user host | list of spaces and channels, invitations, delivery to all devices, archive, gap filling |
 | `mod_group_service` | component | hosts spaces: members, roles, channels, bans and posting blocks, message logs, moderation, MLS state |
 | `mod_calls` | user host, optional | audio and video calls between two accounts, needs a LiveKit server on one of the two sides |
@@ -17,6 +17,8 @@ A space has members, roles and rules, and one or more channels. Open channels ar
 `mod_group_service` also uses a file from `mod_mls`, and `mod_group_calls` one from `mod_calls`, so keep all folders in the module path even on a server that only hosts groups.
 
 **Mail:** this branch also contains two modules for the draft XEP *Mail Topics*, which builds on MLS too. They are described in [MAIL.md](MAIL.md) and can be left out. **The way this draft uses cryptography has not been reviewed by a cryptographer**, so don't use it for anything confidential yet.
+
+Some changes from later versions are already in, see [SPEC-NOTES.md](SPEC-NOTES.md). **When you update, the server deletes the stored backups of identity keys** (`<recovery/>`) and the names of devices, as newer versions of *MLS End-to-End Encryption* demand. This can't be undone.
 
 Clients have to follow the same versions of these documents. This is a first version, tested only with a test client. Try it on a test server before a real one, and see "Not tested" and "Not implemented" below.
 
@@ -153,7 +155,7 @@ The disco#info of an account then contains `urn:xmpp:calls:0` and `urn:xmpp:call
 
 ## Recovery code
 
-`mod_recovery_code` keeps the list of key backups of each account, and which recovery code each was made with. It never sees a code. Add `recovery_code` to the modules of the `VirtualHost`, or to `PROSODY_ENABLE_MODULES`. It needs no options and no library. Backups that exist already appear in the list by themselves. A client marks them once it knows with which code they open.
+`mod_recovery_code` keeps the list of key backups of each account, and which recovery code each was made with. It never sees a code. The backups that it lists are now only those of mail, as `mod_mls` keeps none. *Encrypted Backup* has since replaced this draft, and is not implemented yet. Add `recovery_code` to the modules of the `VirtualHost`, or to `PROSODY_ENABLE_MODULES`. It needs no options and no library. Backups that exist already appear in the list by themselves. A client marks them once it knows with which code they open.
 
 ## Options
 

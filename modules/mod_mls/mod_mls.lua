@@ -1,6 +1,6 @@
 -- MLS End-to-End Encryption (urn:xmpp:mls:0), account server
 --
--- Device registry, KeyPackages, device linking and recovery, and the Delivery
+-- Device registry, KeyPackages, device linking, and the Delivery
 -- Service for one-on-one chats. Load it on a VirtualHost.
 
 local st = require "util.stanza";
@@ -55,6 +55,9 @@ local function load_account(username)
 	account.devices = account.devices or {};
 	account.removed = account.removed or {};
 	account.services = account.services or {};
+	-- Neither is kept any more: a backup of the identity key and the names of devices
+	account.recovery = nil;
+	for _, device in pairs(account.devices) do device.name = nil; end
 	-- pending devices are dropped after a day
 	for id, device in pairs(account.devices) do
 		if device.status == "pending" and device.added < now() - pending_lifetime then account.devices[id] = nil; end
@@ -85,7 +88,7 @@ local function device_list(account, own)
 	for _, item in ipairs(sorted_devices(account)) do
 		local d = item.device;
 		if own then
-			el:tag("device", { id = item.id, status = d.status, name = d.name });
+			el:tag("device", { id = item.id, status = d.status });
 			if d.certificate then el:text_tag("certificate", d.certificate); end
 			if d.status == "pending" then
 				el:text_tag("signature-key", d.signature_key, { scheme = d.scheme });
@@ -201,7 +204,7 @@ end
 
 local function new_active_device(session, el, cert, cert_text)
 	local device = {
-		status = "active", name = el.attr.name, added = now(), certificate = cert_text;
+		status = "active", added = now(), certificate = cert_text;
 		signature_key = base64.encode(cert.signature_key), scheme = cert.scheme;
 	};
 	bind_session(session, el.attr.device, device);
@@ -271,7 +274,7 @@ own["set:register"] = function (session, username, account, el)
 		return nil, mkerr("cancel", "conflict", nil, nil, "The commitment can't be changed any more");
 	end
 	account.devices[id] = {
-		status = "pending", name = el.attr.name, added = existing and existing.added or now();
+		status = "pending", added = existing and existing.added or now();
 		signature_key = key, scheme = scheme:lower(), commitment = commitment, link_proof = proof;
 		confirmed = existing and existing.confirmed, confirmed_by = existing and existing.confirmed_by;
 	};
@@ -353,30 +356,6 @@ own["set:remove-device"] = function (_, username, account, el)
 	return true;
 end
 
-own["get:recovery"] = function (_, _, account)
-	if not account.recovery then return nil, mkerr("cancel", "item-not-found"); end
-	return st.stanza("recovery", { xmlns = xmlns_mls }):text(account.recovery);
-end
-
--- For mod_recovery_code
-module:hook("recovery-backups", function (event)
-	event.backups[xmlns_mls] = load_account(event.username).recovery or false;
-end);
-
-own["set:recovery"] = function (session, username, account, el)
-	local text = (el:get_text() or ""):gsub("%s+", "");
-	if text == "" then
-		account.recovery = nil;
-	else
-		local data = base64.decode(text);
-		if not data or #data < 12 + 32 + 16 or #data > 256 then return nil, bad("Invalid backup"); end
-		account.recovery = text;
-	end
-	save_account(username, account);
-	module:fire_event("recovery-backup-changed", { username = username, origin = session });
-	return true;
-end
-
 own["set:reset-identity"] = function (session, username, account, el)
 	local id, identity = el.attr.device, decode_exact(el.attr["identity-key"], 32);
 	if not check_device_id(id) or not identity then return nil, bad("Invalid device ID or identity key"); end
@@ -388,12 +367,11 @@ own["set:reset-identity"] = function (session, username, account, el)
 		account.removed[old] = now();
 		packages:set(package_key(username, old), nil);
 	end
-	account.identity, account.recovery = identity, nil;
+	account.identity, account.reset_at = identity, now();
 	account.devices = { [id] = new_active_device(session, el, cert, cert_text) };
 	save_account(username, account);
 	module:log("warn", "The MLS identity of %s was reset from %s", username, session.full_jid);
 	devices_changed(username, account);
-	module:fire_event("recovery-backup-changed", { username = username, origin = session });
 	return registered("active");
 end
 
@@ -455,6 +433,23 @@ own["set:publish"] = function (_, username, account, el)
 	end
 	return supply(id, store);
 end
+
+-- For mail: when the account has last started over with a new identity key
+module:hook("mls-identity-reset", function (event)
+	return load_account(event.username).reset_at;
+end);
+
+-- Removes what earlier versions have stored
+module:add_timer(1, function ()
+	local users = {};
+	for username in accounts:users() do users[#users+1] = username; end
+	for _, username in ipairs(users) do
+		local stored = accounts:get(username);
+		local old = stored and stored.recovery ~= nil;
+		for _, device in pairs(stored and stored.devices or {}) do old = old or device.name ~= nil; end
+		if old then save_account(username, load_account(username)); end
+	end
+end);
 
 -- Requests from others --------------------------------------------------------------
 

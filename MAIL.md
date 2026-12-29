@@ -1,6 +1,6 @@
 # Mail Topics for Prosody
 
-Server side of the draft XEP *Mail Topics* (`urn:xmpp:mail-topics:1`, 0.0.12): formatted, end-to-end encrypted letters that belong to a topic. The letters are encrypted with MLS. The server signs the record of each letter with its time of receipt, so that members can later prove what was written. It can't read any of it.
+Server side of the draft XEP *Mail Topics* (`urn:xmpp:mail-topics:1`, 0.0.12, with some later changes, see [SPEC-NOTES.md](SPEC-NOTES.md)): formatted, end-to-end encrypted letters that belong to a topic. The letters are encrypted with MLS. The server signs the record of each letter with its time of receipt, so that members can later prove what was written. It can't read any of it.
 
 > **Not reviewed by a cryptographer.** The algorithms come from MLS (RFC 9420) and other published standards, and established libraries carry them out. How the draft combines them has not been checked by an expert. Don't rely on it for anything confidential before that has happened.
 
@@ -11,7 +11,7 @@ This is a first version, tested only with a test client. The draft may still cha
 | `mod_mail_accounts` | user host | mailbox, wrapped keys, topic settings, blocking, archive of whole topics, notice about lost access |
 | `mod_mail_service` | component | hosts topics: puts letters in order, signs the history, passes letters on, decides which devices are in the MLS groups (`mail_groups.lib.lua`) |
 
-**Mail needs `mod_mls`** on every user host, as it uses the devices and KeyPackages that are set up for chat. `mod_mail_accounts` loads it by itself. The mail service uses `mls_ds.lib.lua` from `mod_mls` and the library `xmpp_mls.so`, so keep the folders `mod_mls`, `mod_mail_accounts` and `mod_mail_service` in the module path together. `mod_mls` is slightly newer here than on `main`, so take all modules and the library from the same branch.
+**Mail needs `mod_mls`** on every user host, as it uses the devices and KeyPackages that are set up for chat. `mod_mail_accounts` loads it by itself. The mail service uses `mls_ds.lib.lua` from `mod_mls` and the library `xmpp_mls.so`, so keep the folders `mod_mls`, `mod_mail_accounts` and `mod_mail_service` in the module path together. Take all modules and the library from the same branch.
 
 ## Coming from the version with OpenPGP
 
@@ -23,7 +23,7 @@ The branch `mail-topics` contains the version before MLS (`urn:xmpp:mail-topics:
 
 ## Run with Docker
 
-1. Download the [`Dockerfile` of this branch](https://raw.githubusercontent.com/NoelGisler/prosody-mls-groups/mail-mls/Dockerfile). In it, replace `#main` with `#mail-mls`, as long as the branch is not merged.
+1. Download the [`Dockerfile`](https://raw.githubusercontent.com/NoelGisler/prosody-mls-groups/main/Dockerfile). It builds from `main`.
 2. Extend the environment in your `compose.yaml`:
 
 ```yaml

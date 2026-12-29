@@ -8,6 +8,18 @@ from mail_harness import LABEL, M, N, T, TM, Mail, commit_of, Record, Error, b64
 side_id = lambda: secrets.token_hex(8)
 
 
+def position(version, record, side=None):
+    """An encrypted receipt. The server can't open it, so random bytes of the right size do."""
+    data = b64(secrets.token_bytes(12 + 512 + 16))
+    s = f" side='{side}'" if side else ""
+    return f"<position xmlns='{N}'{s} version='{version}' group-id='{record.gid}' epoch='{record.epoch}'>{data}</position>"
+
+
+def sent(xml):
+    e = ET.fromstring(xml)
+    return e.get("version"), e.get("epoch"), e.text
+
+
 async def people(who, *hosts):
     return [await who(n, h).setup() for n, h in zip(("alice", "bob", "carol", "dave", "erin", "frank"), hosts)]
 
@@ -259,7 +271,7 @@ async def test_side_letters(who, _):
     assert r2.number == 2 and r2.previous == r.id
     # Alice, although owner, can't tell that it exists
     for xml, type_ in ((alice.post_xml(topic, "x", bare(alice, bob), "", s), "set"), (f"<history xmlns='{N}' side='{s}'/>", "get"), (f"<positions xmlns='{N}' side='{s}'/>", "get"),
-                       (f"<history xmlns='{N}' before='{r2.id}'/>", "get"), (f"<position xmlns='{N}' read='{r.id}'/>", "set")):
+                       (f"<history xmlns='{N}' before='{r2.id}'/>", "get"), (position(1, r, s), "set")):
         a = await alice.fails("item-not-found", type_, xml, topic)
         b = await alice.fails("item-not-found", type_, xml.replace(s, side_id()).replace(r2.id, sha(b"1")).replace(r.id, sha(b"2")), topic)
         assert ET.tostring(a.element) == ET.tostring(b.element)
@@ -272,7 +284,7 @@ async def test_side_letters(who, _):
     await bob.fails("conflict", "set", bob.post_xml(topic, "x", [bob.bare, "x@a.test"], "<start/>", side_id()), topic, "members-changed")
     await bob.fails("bad-request", "set", bob.post_xml(topic, "x", bare(carol, bob), "<start/>", side_id()), topic)
     # Receipts stay among them
-    await bob.iq("set", f"<position xmlns='{N}' side='{s}' read='{r.id}'/>", topic)
+    await bob.iq("set", position(1, r, s), topic)
     await carol.wait(lambda m: m.find(T + "positions") is not None and m.find(T + "positions").get("side") == s, "receipt")
     # When Bob leaves, both threads show it
     await bob.leave(topic)
@@ -311,21 +323,19 @@ async def test_adding(who, _):
     assert [x.id for x in await frank.history(topic)] == [f.id]
     unknown = sha(b"nothing")
     for id_ in (first.id, r.id):
-        for xml, type_ in ((f"<history xmlns='{N}' before='%s'/>", "get"), (f"<position xmlns='{N}' read='%s'/>", "set")):
+        for xml, type_ in ((f"<history xmlns='{N}' before='%s'/>", "get"),):
             a, b = await frank.fails("item-not-found", type_, xml % id_, topic), await frank.fails("item-not-found", type_, xml % unknown, topic)
             assert ET.tostring(a.element) == ET.tostring(b.element)
-    # Receipts for what he can't see are left out
-    await bob.iq("set", f"<position xmlns='{N}' delivered='{f.id}' read='{r.id}'/>", topic)
-    p = (await frank.wait(lambda m: m.find(T + "positions") is not None, "receipt")).find(f"{T}positions/{T}position")
-    assert p.get("delivered") == f.id and p.get("read") is None
+    # Receipts from epochs before his access are left out
+    early = position(1, first)
+    await bob.iq("set", early, topic)
+    assert len((await frank.iq("get", f"<positions xmlns='{N}'/>", topic))[0]) == 0
+    p = (await alice.iq("get", f"<positions xmlns='{N}'/>", topic))[0]
+    assert (p[0].get("version"), p[0].get("epoch"), p[0].text) == sent(early)
+    late = position(2, f)
+    await bob.iq("set", late, topic)
     p = (await frank.iq("get", f"<positions xmlns='{N}'/>", topic))[0]
-    assert len(p) == 1 and p[0].get("read") is None
-    p = (await alice.iq("get", f"<positions xmlns='{N}'/>", topic))[0]
-    assert p[0].get("read") == r.id
-    # An earlier position is ignored
-    await bob.iq("set", f"<position xmlns='{N}' delivered='{first.id}'/>", topic)
-    p = (await alice.iq("get", f"<positions xmlns='{N}'/>", topic))[0]
-    assert p[0].get("delivered") == f.id
+    assert len(p) == 1 and p[0].text == sent(late)[2]
     # Whom Frank adds can read as much as he can
     now = [*now, dave]
     r = await says(frank, topic, "Dave too", now, dave, change=f"<add jid='{dave.bare}' history='all'/>")
@@ -393,17 +403,22 @@ async def test_receipts(who, _):
     topic, first = await alice.start("Hello", bob)
     r = await bob.reads("Hello")
     laptop = await who("alice", "a.test", "laptop").setup(False)
-    await bob.iq("set", f"<position xmlns='{N}' delivered='{r.id}'><unreadable entry='{r.id}'/></position>", topic)
-    for x in (alice, laptop):
+    one = position(1, r)
+    await bob.iq("set", one, topic)
+    # Everybody gets it, also the one who has reported
+    for x in (alice, laptop, bob):
         p = (await x.wait(lambda m: m.find(T + "positions") is not None, "receipt")).find(f"{T}positions/{T}position")
-        assert p.get("jid") == bob.bare and p.get("delivered") == r.id and p[0].get("entry") == r.id
-    # 'read' alone says nothing about this, but with 'delivered', the list is complete
-    unreadable = lambda p: [u.get("entry") for u in p[0][0]]
-    await bob.iq("set", f"<position xmlns='{N}' read='{r.id}'/>", topic)
-    assert unreadable(await alice.iq("get", f"<positions xmlns='{N}'/>", topic)) == [r.id]
-    await bob.iq("set", f"<position xmlns='{N}' delivered='{r.id}'/>", topic)
-    assert unreadable(await alice.iq("get", f"<positions xmlns='{N}'/>", topic)) == []
-    await bob.fails("item-not-found", "set", f"<position xmlns='{N}' read='{sha(b'x')}'/>", topic)
+        assert p.get("jid") == bob.bare and p.get("group-id") == r.gid and (p.get("version"), p.get("epoch"), p.text) == sent(one)
+        assert p.get("delivered") is None and p.get("read") is None
+    # The next version has to be one higher. Otherwise the stored one comes back.
+    for version in (1, 3):
+        e = await bob.fails("conflict", "set", position(version, r), topic, "position")
+        assert e.element.find(f".//{T}position").text == sent(one)[2]
+    two = position(2, r)
+    await bob.iq("set", two, topic)
+    assert (await alice.iq("get", f"<positions xmlns='{N}'/>", topic))[0][0].text == sent(two)[2]
+    for bad in (f"<position xmlns='{N}' read='{r.id}'/>", position(3, r).replace("</position>", "AAAA</position>")):
+        await bob.fails("bad-request", "set", bad, topic)
 
 
 async def test_asking(who, _):
@@ -898,9 +913,9 @@ async def test_access_lost(who, _):
     topic, _ = await alice.start("Hello", bob, dave)
     await says(bob, topic, "Hi", (alice, bob, dave), alice, dave)
     await says(dave, topic, "Hey", (alice, bob, dave), alice, bob)
-    c = (await bob.iq("get", f"<correspondents xmlns='{N}'/>"))[0]
-    assert [x.get("jid") for x in c] == bare(alice, dave)
-    await bob.iq("set", f"<correspondents xmlns='{N}'><forget jid='{dave.bare}'/></correspondents>")
+    await bob.fails("service-unavailable", "get", f"<correspondents xmlns='{N}'/>")
+    # Both letters are still in Bob's mailbox, but Alice has blocked nobody and Bob has blocked Dave
+    await bob.iq("set", f"<block xmlns='urn:xmpp:blocking'><item jid='{dave.bare}'/></block>")
     lost = lambda account: f"<access-lost xmlns='{N}' account='{account}' stamp='2027-01-09T08:15:40Z'/>"
     # No client can send the notice, wherever it is
     await bob.fails("forbidden", "set", lost(bob.bare), alice.bare)
@@ -912,9 +927,12 @@ async def test_access_lost(who, _):
     await send(bob, bob.bare, bob.bare)
     await send(carol, carol.bare, "c.test")
     assert not any(i.tag == T + "access-lost" for i in alice.items)
-    xml = bob.mail_key_xml(secrets.token_hex(16), " replace='lost'")
-    await bob.iq("set", xml)
-    await bob.iq("set", xml)
+    lost_account = f"<account xmlns='{N}' enabled='true' lost='true'/>"
+    # Only with a new identity key, and only once
+    await bob.fails("not-allowed", "set", lost_account)
+    new = await who("bob", "b.test", "new").setup(False, reset=True)
+    await new.iq("set", lost_account)
+    await new.fails("not-allowed", "set", lost_account)
     for _ in range(80):
         await alice.fetch()
         if n := [i for i in alice.items if i.tag == T + "access-lost"]:
@@ -922,12 +940,27 @@ async def test_access_lost(who, _):
         await asyncio.sleep(0.1)
     assert len(n) == 1 and n[0].get("account") == bob.bare and n[0].get("stamp")
     await dave.fetch()
-    assert not any(i.tag == T + "access-lost" for i in dave.items), "was taken from the list"
-    # One a day at most
-    await bob.iq("set", bob.mail_key_xml(secrets.token_hex(16), " replace='lost'"))
-    await asyncio.sleep(1)
-    await alice.fetch()
-    assert len([i for i in alice.items if i.tag == T + "access-lost"]) == 1
+    assert not any(i.tag == T + "access-lost" for i in dave.items), "is blocked"
+
+
+async def test_account(who, _):
+    """Mail can be turned on and off"""
+    alice, = await people(who, "a.test")
+    bob = await who("bob", "b.test").setup(mail=False)
+    bob.stores_keys = False  # it has no mail key
+    ask = f"<account xmlns='{N}'/>"
+    info = "<query xmlns='http://jabber.org/protocol/disco#info'/>"
+    enabled = lambda el: el[0].get("enabled")
+    features = lambda el: [f.get("var") for f in el[0]]
+    assert enabled(await bob.iq("get", ask)) == "false" and N not in features(await bob.iq("get", info))
+    await bob.fails("bad-request", "set", f"<account xmlns='{N}' enabled='yes'/>")
+    await bob.iq("set", f"<account xmlns='{N}' enabled='true'/>")
+    assert enabled(await bob.iq("get", ask)) == "true" and N in features(await bob.iq("get", info))
+    await alice.start("Hello", bob)
+    await bob.reads("Hello")
+    await bob.iq("set", f"<account xmlns='{N}' enabled='false'/>")
+    assert enabled(await bob.iq("get", ask)) == "false" and N not in features(await bob.iq("get", info))
+    await alice.fails("service-unavailable", "get", ask, bob.bare)
 
 
 async def test_push(who, _):

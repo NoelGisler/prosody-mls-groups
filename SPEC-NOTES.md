@@ -43,3 +43,16 @@ The mail modules follow Mail Topics 0.0.12, which builds on MLS and settles what
 
 - The file of a `<commit-file/>` holds the whole `<commit/>` with the handshake message inside it, never the address of a second file. The own server copies it without reading it. (9.1)
 - Commits of devices that joined by themselves wait for the next entry with a letter, as only such a record names an MLS group. (9.1)
+
+## Changes from later versions
+
+The versions above are still the ones that the modules follow as a whole. These later changes are in:
+
+- MLS 0.0.26 and 0.0.33: the server keeps no names of devices and no backup of the identity key.
+- Mail Topics 0.0.18: no list of correspondents. The notice about lost access goes to the authors of the letters in the mailbox, after `<account lost='true'/>`, and no longer because of `replace='lost'`.
+- Mail Topics 0.0.21: receipts are encrypted.
+- Mail Topics 0.0.26, only in part: `<account/>` turns mail on and off. Accounts that have a mail key count as turned on. The mail key, topic keys, private data, settings and kept topics are still at the server, until Mail Archive exists.
+
+Open for the draft:
+
+- Mail Topics 9.5 doesn't say when undelivered='true' ends. As the server can't see any more how far a member has got, it ends with the member's next receipt.

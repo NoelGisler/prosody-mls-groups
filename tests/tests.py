@@ -67,7 +67,7 @@ async def test_linking(who, _):
     assert r[0].get("status") == "pending"
     note = await phone.wait(lambda m: m.find(f"{{{M}}}devices/{{{M}}}device[@status='pending']") is not None, "pending device")
     pending = note.find(f"{{{M}}}devices/{{{M}}}device[@status='pending']")
-    assert pending.find("{*}commitment").text == commitment and pending.get("name") == "Laptop"
+    assert pending.find("{*}commitment").text == commitment and pending.get("name") is None
     # not visible to others, and can't publish yet
     bob = await who("bob", "b.test").setup()
     seen = (await bob.iq("get", f"<devices xmlns='{M}'/>", phone.bare))[0]
@@ -108,14 +108,11 @@ async def test_registration(who, _):
     broken.pub, broken.cert = alice.pub, alice.cert[:-6] + "AAAA=="
     broken.w = None
     await other.fails("bad-request", "set", broken.registration(), app="invalid-certificate")
-    # recovery
-    await other.fails("item-not-found", "get", f"<recovery xmlns='{M}'/>")
-    blob = b64(secrets.token_bytes(60))
-    await alice.iq("set", f"<recovery xmlns='{M}'>{blob}</recovery>")
-    assert (await other.iq("get", f"<recovery xmlns='{M}'/>"))[0].text == blob
+    # The server keeps no backup of the identity key
+    for type_, xml in (("get", f"<recovery xmlns='{M}'/>"), ("set", f"<recovery xmlns='{M}'>{b64(secrets.token_bytes(60))}</recovery>")):
+        await alice.fails("feature-not-implemented", type_, xml)
     # others can't ask for it, or act on the account
     bob = await who("bob", "b.test").setup()
-    await bob.fails("forbidden", "get", f"<recovery xmlns='{M}'/>", alice.bare)
     await bob.fails("forbidden", "set", f"<remove-device xmlns='{M}' device='{alice.id}'/>", alice.bare)
     await bob.fails("forbidden", "set", f"<claim xmlns='{M}' suite='0x0001'/>", alice.bare)
     # an account that does not exist looks like one without devices
@@ -1991,63 +1988,6 @@ async def test_direct_calls_push(who, _):
     await x.ask("leave", session=x.session)
     await asyncio.sleep(1.5)
     assert len(pushes(bob.user)) == 1
-
-
-# Recovery code
-
-async def test_recovery_code(who, _):
-    alice, bob = await who("alice", "a.test").setup(), await who("bob", "a.test").setup()
-    laptop = await who("alice", "a.test", "laptop").setup(first=False)
-    one, two, three = "1" * 32, "2" * 32, "3" * 32
-    info = "<query xmlns='http://jabber.org/protocol/disco#info'/>"
-    assert RC in ET.tostring(await alice.iq("get", info)).decode()
-    parse = lambda el: (el.get("id"), {b.get("protocol"): b.get("code") for b in el})
-    ask = f"<code xmlns='{RC}'/>"
-    get = lambda d: d.iq("get", ask)
-    new = lambda id_, previous="": f"<code xmlns='{RC}' id='{id_}'{f' previous={chr(39)}{previous}{chr(39)}' if previous else ''}/>"
-    mark = lambda id_, *names: f"<code xmlns='{RC}' id='{id_}'>" + "".join(f"<backup protocol='{n}'/>" for n in names) + "</code>"
-    backup = lambda: f"<recovery xmlns='{M}'>{b64(secrets.token_bytes(60))}</recovery>"
-
-    async def news(d):
-        m = await d.wait(lambda m: m.find(f"{{{RC}}}code") is not None, "changed list")
-        assert (m.get("type"), m.get("from")) == ("headline", d.bare)
-        return parse(m.find(f"{{{RC}}}code"))
-
-    for type_, xml in (("get", ask), ("set", new(one))):
-        await bob.fails("forbidden", type_, xml, alice.bare)
-    assert parse((await get(alice))[0]) == (None, {})
-    # A backup of a client that does not know the list
-    await alice.iq("set", backup())
-    assert parse((await get(laptop))[0]) == (None, {M: None})
-
-    await alice.fails("bad-request", "set", new("xyz"))
-    await alice.fails("conflict", "set", new(one, two), app="code")
-    await alice.fails("conflict", "set", mark(one, M), app="code")
-    # Two devices at once
-    results = await asyncio.gather(alice.iq("set", new(one)), laptop.iq("set", new(two)), return_exceptions=True)
-    failed = [r for r in results if isinstance(r, Error)]
-    assert len(failed) == 1 and failed[0].condition == "conflict"
-    current, (winner, other) = parse((await get(alice))[0])[0], ((alice, laptop) if isinstance(results[1], Error) else (laptop, alice))
-    assert parse(failed[0].element.find(f"{{{RC}}}code")) == (current, {M: None})
-    assert await news(other) == (current, {M: None})
-    await winner.fails("conflict", "set", new(three), app="code")
-    assert not [m for m in winner.inbox if m.find(f"{{{RC}}}code") is not None]
-
-    # Unknown protocols are listed, known ones only if there is a backup
-    await alice.iq("set", mark(current, M, "urn:xmpp:contact-book:0"))
-    assert await news(laptop) == (current, {M: current, "urn:xmpp:contact-book:0": current})
-    await alice.iq("set", new(three, current))
-    assert await news(laptop) == (three, {M: current, "urn:xmpp:contact-book:0": current})
-    await alice.fails("conflict", "set", mark(current, M), app="code")
-    # A new backup is not marked, a deleted one is not listed
-    await alice.iq("set", backup())
-    assert await news(laptop) == (three, {M: None, "urn:xmpp:contact-book:0": current})
-    await alice.iq("set", mark(three, M))
-    assert await news(laptop) == (three, {M: three, "urn:xmpp:contact-book:0": current})
-    await alice.iq("set", f"<recovery xmlns='{M}'/>")
-    assert await news(laptop) == (three, {"urn:xmpp:contact-book:0": current})
-    await alice.iq("set", mark(three, M))
-    assert parse((await get(alice))[0]) == (three, {"urn:xmpp:contact-book:0": current})
 
 
 async def test_calls_media(who, _):
