@@ -492,6 +492,25 @@ fn xmpp_mls(lua: &Lua) -> LuaResult<LuaTable> {
         ret(lua, parameters(&ds, &public.as_bytes(), if kind == "group" { 2 } else { 1 }, addresses).map(LuaBytes))
     })?)?;
 
+    // propose_first_add(group_id, key_package, private, public) -> Add proposal for epoch 0 of a group
+    // that its creator hasn't shown to us yet. It has no reference: that comes with add_pending.
+    m.set("propose_first_add", lua.create_function(|lua, (id, kp, private, public): (LuaString, LuaString, LuaString, LuaString)| {
+        let r = (|| {
+            let k = key_package(OpenMlsRustCrypto::default().crypto(), &kp.as_bytes())?;
+            let signer = SignatureKeyPair::from_raw(k.kp.ciphersuite().signature_algorithm(), private.as_bytes().to_vec(), public.as_bytes().to_vec());
+            ExternalProposal::new_add::<OpenMlsRustCrypto>(
+                k.kp, GroupId::from_slice(&id.as_bytes()), GroupEpoch::from(0), &signer, SenderExtensionIndex::new(0),
+            ).map_err(err("proposal"))?.tls_serialize_detached().map_err(err("proposal"))
+        })();
+        ret(lua, r.map(LuaBytes))
+    })?)?;
+
+    // sign(private, data) -> Ed25519 signature
+    m.set("sign", lua.create_function(|lua, (private, data): (LuaString, LuaString)| {
+        let r = OpenMlsRustCrypto::default().crypto().sign(SignatureScheme::ED25519, &data.as_bytes(), &private.as_bytes());
+        ret(lua, r.map(LuaBytes).map_err(err("signature")))
+    })?)?;
+
     // open(group_info, tree or nil) -> group
     m.set("open", lua.create_function(|lua, (gi, tree): (LuaString, Option<LuaString>)| {
         let tree = tree.map(|t| t.as_bytes().to_vec());

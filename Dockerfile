@@ -1,4 +1,4 @@
-# Prosody with the modules for MLS encryption and spaces.
+# Prosody with the modules for MLS encryption, spaces and mail.
 # Fetches everything from GitHub, so this file is all you need.
 
 FROM rust:1-slim-trixie AS build

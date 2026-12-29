@@ -21,9 +21,10 @@ local bare_sessions = prosody.bare_sessions;
 local ds = module:require "mod_mls/mls_ds";
 local native, mkerr, send_error = ds.native, ds.error, ds.send_error;
 local xmlns_mls = ds.xmlns;
+-- luacheck: globals hosted_chat is_removed
 
 module:depends("mam");
-ds.serve_blobs();
+ds.serve_blobs("/mls");
 
 local dormant_after = module:get_option_number("mls_dormant_days", 60) * 86400;
 local pending_lifetime = 86400;
@@ -164,6 +165,7 @@ module:add_timer(60, retry_announcements);
 local function devices_changed(username, account)
 	notify(username, device_list(account, true));
 	announce(username, account);
+	module:fire_event("mls-devices-changed", { username = username }); -- for mod_calls
 end
 
 -- Requests from the user's own clients --------------------------------------------
@@ -356,7 +358,12 @@ own["get:recovery"] = function (_, _, account)
 	return st.stanza("recovery", { xmlns = xmlns_mls }):text(account.recovery);
 end
 
-own["set:recovery"] = function (_, username, account, el)
+-- For mod_recovery_code
+module:hook("recovery-backups", function (event)
+	event.backups[xmlns_mls] = load_account(event.username).recovery or false;
+end);
+
+own["set:recovery"] = function (session, username, account, el)
 	local text = (el:get_text() or ""):gsub("%s+", "");
 	if text == "" then
 		account.recovery = nil;
@@ -366,6 +373,7 @@ own["set:recovery"] = function (_, username, account, el)
 		account.recovery = text;
 	end
 	save_account(username, account);
+	module:fire_event("recovery-backup-changed", { username = username, origin = session });
 	return true;
 end
 
@@ -385,6 +393,7 @@ own["set:reset-identity"] = function (session, username, account, el)
 	save_account(username, account);
 	module:log("warn", "The MLS identity of %s was reset from %s", username, session.full_jid);
 	devices_changed(username, account);
+	module:fire_event("recovery-backup-changed", { username = username, origin = session });
 	return registered("active");
 end
 
@@ -468,26 +477,12 @@ local function may_claim(username, from, with)
 	return wanted:get(username.." "..from) or peer_in_roster(username, from) or allow_strangers;
 end
 
-local function handle_claim(username, stanza)
-	local from = stanza.attr.from;
-	local claim = stanza.tags[1];
+-- Hands out KeyPackages. 'service' is told about changed devices from now on.
+local function claim_packages(username, service, claim)
 	local reply = st.stanza("claimed", { xmlns = xmlns_mls });
-	local allowed = may_claim(username, from, claim.attr.with);
-	-- Only a space from the user's list gets the higher limit
-	local by_space = allowed and not claim.attr.with;
-	local key = username.." "..from..(by_space and " space" or "");
-	local limit = claim_throttles:get(key);
-	if not limit then
-		limit = throttle.create(by_space and space_claims_per_hour or claims_per_hour, 3600);
-		claim_throttles:set(key, limit);
-	end
-	if not limit:poll(1) or not allowed then
-		module:log("info", "Refused claim for %s by %s", username, from);
-		return reply;
-	end
 	local account = load_account(username);
-	if not account.services[from] then
-		account.services[from] = true;
+	if not account.services[service] then
+		account.services[service] = true;
 		save_account(username, account);
 	end
 	local only;
@@ -521,6 +516,30 @@ local function handle_claim(username, stanza)
 	return reply;
 end
 
+-- mod_mail_accounts decides by itself who may add its users to a topic
+module:hook("mls-claim-packages", function (event)
+	return claim_packages(event.username, event.service, event.claim);
+end);
+
+local function handle_claim(username, stanza)
+	local from = stanza.attr.from;
+	local claim = stanza.tags[1];
+	local allowed = may_claim(username, from, claim.attr.with);
+	-- Only a space from the user's list gets the higher limit
+	local by_space = allowed and not claim.attr.with;
+	local key = username.." "..from..(by_space and " space" or "");
+	local limit = claim_throttles:get(key);
+	if not limit then
+		limit = throttle.create(by_space and space_claims_per_hour or claims_per_hour, 3600);
+		claim_throttles:set(key, limit);
+	end
+	if not limit:poll(1) or not allowed then
+		module:log("info", "Refused claim for %s by %s", username, from);
+		return st.stanza("claimed", { xmlns = xmlns_mls });
+	end
+	return claim_packages(username, from, claim);
+end
+
 -- Delivery Service for one-on-one chats -----------------------------------------------
 
 local loaded_chats = cache.new(500);
@@ -545,7 +564,9 @@ local function get_chat(username, other)
 				index[other] = true;
 				chat_index:set(username, index);
 			end
-			return chats:set(key, data);
+			local ok, err = chats:set(key, data);
+			module:fire_event("mls-chat-changed", { username = username, other = other }); -- for mod_calls
+			return ok, err;
 		end;
 		emit = function (build, recipients)
 			for _, account in ipairs(recipients or members) do
@@ -564,6 +585,13 @@ end
 local function hosts_chat(jid, other)
 	return jid == other or native.sha256(jid) < native.sha256(other);
 end
+
+-- For mod_calls: the chat, if its Delivery Service is that of our user
+function hosted_chat(username, other)
+	return hosts_chat(username.."@"..host, other) and get_chat(username, other) or nil;
+end
+
+function is_removed(username, device) return load_account(username).removed[device] ~= nil; end
 
 local ds_requests = {
 	["get:parameters"] = true, ["set:create"] = true, ["set:commit"] = true;

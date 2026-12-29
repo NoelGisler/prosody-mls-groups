@@ -43,7 +43,7 @@ local ds = module:require "mod_mls/mls_ds";
 local mkerr, send_error, xmlns_mls = ds.error, ds.send_error, ds.xmlns;
 
 module:depends("disco");
-ds.serve_blobs();
+ds.serve_blobs("/mls-groups");
 module:add_identity("conference", "group", module:get_option_string("name", "Groups"));
 module:add_feature(xmlns_groups);
 module:add_feature(xmlns_mls);
