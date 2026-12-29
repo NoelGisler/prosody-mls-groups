@@ -10,14 +10,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 G, M = "urn:xmpp:groups:1", "urn:xmpp:mls:0"
 MAM, RSM, SID, HINTS = "urn:xmpp:mam:2", "http://jabber.org/protocol/rsm", "urn:xmpp:sid:0", "urn:xmpp:hints"
 SE = "urn:ietf:params:xml:ns:xmpp-stanzas"
-C = "urn:xmpp:group-calls:1"
+C, GC = "urn:xmpp:calls:0", "urn:xmpp:group-calls:2"
+RC = "urn:xmpp:recovery-code:0"
 LIVEKIT_SECRET = "a-secret-for-tests-with-32-characters"
 IPS = {"a.test": "127.0.0.1", "b.test": "127.0.0.2"}
 b64 = lambda b: base64.b64encode(b).decode()
 
 
 class Server:
-    def __init__(self, host, root, users, storage, prosody, native, extra="", shared_http=False):
+    def __init__(self, host, root, users, storage, prosody, native, extra="", shared_http=False, push=False):
         self.host, self.dir, self.prosody = host, os.path.join(root, host), prosody
         os.makedirs(self.dir + "/data")
         os.makedirs(self.dir + "/certs")
@@ -30,6 +31,13 @@ class Server:
         if shared_http:
             extra += f'\nhttp_host = "{host}"'
             component = component.replace('  http_external_url = "https://groups.a.test/"\n', "")
+        # b.test has no media server, so the calls between the two are always hosted by a.test
+        livekit_options = f'''
+calls_livekit_url = "ws://127.0.0.1:7880"
+calls_livekit_api_url = "http://127.0.0.1:7980"
+calls_livekit_key = "testkey"
+calls_livekit_secret = "{LIVEKIT_SECRET}"
+calls_stun_host = "turn.a.test"''' if host == "a.test" else ""
         open(self.dir + "/prosody.cfg.lua", "w").write(f'''
 run_as_root = true
 pidfile = "{self.dir}/prosody.pid"
@@ -53,15 +61,14 @@ group_service_position_interval = 1
 account_groups_startup_check = 1
 mls_dormant_days = 0.00004 -- 3.5 seconds
 group_service_invite_days = 0.0001 -- 8.6 seconds
-group_calls_livekit_url = "ws://127.0.0.1:7880"
-group_calls_livekit_api_url = "http://127.0.0.1:7980"
-group_calls_livekit_key = "testkey"
-group_calls_livekit_secret = "{LIVEKIT_SECRET}"
+{livekit_options}
 group_calls_lease = 4
+calls_lease = 4
+calls_ring_time = 6
 group_calls_max_participants = 3
 {extra}
 VirtualHost "{host}"
-  modules_enabled = {{ "mls", "account_groups", "run_tasks" }}
+  modules_enabled = {{ "mls", "account_groups", "calls", "recovery_code", {'"cloud_notify",' if push else ""} "run_tasks" }}
 {component}''')
 
     def start(self):
@@ -585,6 +592,6 @@ class Device(Client):
         v = lambda b: bytes([len(b)]) + b
         jid, device, session = participant.get("jid"), participant.get("device"), participant.get("session")
         channel = channel_of(conv)
-        context = b"\x02" + v(channel.encode()) + v(call.encode()) + v(jid.encode()) + bytes.fromhex(device) + bytes.fromhex(session)
-        r = self.m("export", conv=mls_group_of(channel), label="XMPP-MLS Group Call v1", context=b64(context), length=32)
+        context = b"\x01" + v(channel.encode()) + v(call.encode()) + v(jid.encode()) + bytes.fromhex(device) + bytes.fromhex(session)
+        r = self.m("export", conv=mls_group_of(channel), label="XMPP-MLS Call v1", context=b64(context), length=32)
         return r["secret"], r["epoch"] % 16

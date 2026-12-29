@@ -30,6 +30,22 @@ async def become_unknown(topic, *clients):
     await clients[0].fails("item-not-found", "get", f"<history xmlns='{N}'/>", topic)
 
 
+async def test_recovery_code(who, _):
+    """The backup of the mail key is in the list of the Account Recovery Code"""
+    alice, = await people(who, "a.test")
+    rc, id_ = "urn:xmpp:recovery-code:0", "1" * 32
+
+    async def listed():
+        r = (await alice.iq("get", f"<code xmlns='{rc}'/>"))[0]
+        return {b.get("protocol"): b.get("code") for b in r}
+    assert await listed() == {N: None}
+    await alice.iq("set", f"<code xmlns='{rc}' id='{id_}'/>")
+    await alice.iq("set", f"<code xmlns='{rc}' id='{id_}'><backup protocol='{N}'/></code>")
+    assert await listed() == {N: id_}
+    await alice.iq("set", alice.mail_key_xml())
+    assert await listed() == {N: None}
+
+
 # Keys
 
 async def test_mail_key(who, _):

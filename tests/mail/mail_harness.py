@@ -98,7 +98,7 @@ mail_retention_days = {a.retention}  mail_service_retention_days = {a.retention}
 {a.extra}
 VirtualHost "{host}"
   http_external_url = "https://{host}:5281/"
-  modules_enabled = {{ "mail_accounts", "mail_test" }}
+  modules_enabled = {{ "mail_accounts", "recovery_code", "mail_test" }}
 {tls(host)}{component}''')
 
     def start(self):
