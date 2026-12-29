@@ -52,7 +52,11 @@ The versions above are still the ones that the modules follow as a whole. These 
 - Mail Topics 0.0.18: no list of correspondents. The notice about lost access goes to the authors of the letters in the mailbox, after `<account lost='true'/>`, and no longer because of `replace='lost'`.
 - Mail Topics 0.0.21: receipts are encrypted.
 - Mail Topics 0.0.26, only in part: `<account/>` turns mail on and off. Accounts that have a mail key count as turned on. The mail key, topic keys, private data, settings and kept topics are still at the server, until Mail Archive exists.
-
-Open for the draft:
-
 - Mail Topics 0.0.29: the member's own server reports delivery with `<delivered/>` once a device confirms a letter in its mailbox. 'undelivered' lists entry IDs until the member's client says `<obtained/>`. Delivery of a topic is held back with `<hold/>` and `<release/>` in the mailbox request.
+- Account-Based Group Chat 0.0.28: space types, encrypted info and pictures, client-chosen channel IDs, no member names, `<only-for/>` reports, pruning of logs. Not included: what belongs to Encrypted Backup, Contact Permissions and the newer call drafts.
+- MLS 0.0.35, section 11, and Server Delivery Receipts 0.0.11: the message cache, messages for a single device, receipts in chats and spaces. The roster stands in for the flags of Contact Permissions. Other changes between MLS 0.0.9 and 0.0.35 are only in as far as listed here.
+
+## Delivery
+
+- mod_mam archives a message to oneself twice, once when it is sent and once when it arrives, and devices only get the ID of the second copy. The first one is not archived for accounts with devices.
+- Entries that arrived before a device turned on Stream Management are never confirmed by it, so they hold back its position in a space until they are deleted or another device confirms them.

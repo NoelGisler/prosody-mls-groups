@@ -2,7 +2,7 @@
 import asyncio, base64, hashlib, os, secrets
 import harness, datetime
 import xml.etree.ElementTree as ET
-from harness import channel_of, C, GC, RC, G, M, MAM, SID, HINTS, Device, Error, b64
+from harness import channel_of, C, GC, RC, G, M, MAM, SID, HINTS, Device, Error, b64, SR, RSM
 
 SERVICE = "groups.a.test"
 
@@ -16,12 +16,26 @@ def learn(created):
     return [a for a, _ in channels]
 
 
+def sealed(text):
+    """What a client would have encrypted: the servers only see Base64"""
+    return b64(b"\0" * 12 + text.encode() + b"\0" * 16)
+
+
+def det(text):
+    return f"<details>{sealed(text)}</details>"
+
+
+def title(el):
+    d = el.find("{*}details")
+    return None if d is None or not d.text else base64.b64decode(d.text)[12:-16].decode()
+
+
 async def group_of(alice, *others, policy="", name="Balcony"):
     """Alice creates a group chat, which is a space with one channel, and the MLS group for it"""
     for o in others:
         await alice.befriend(o)
     members = "".join(f"<member jid='{o.bare}'/>" for o in others)
-    r = (await alice.iq("set", f"<create xmlns='{G}' service='{SERVICE}'><info><name>{name}</name></info><policy {policy}/>{members}</create>"))[0]
+    r = (await alice.iq("set", f"<create xmlns='{G}' service='{SERVICE}'>{det(name)}<policy {policy}/>{members}</create>"))[0]
     g = r.get("jid")
     learn(r)
     assert all(m.get("status") == "invited" for m in r.findall("{*}member")), "invitations"
@@ -479,7 +493,7 @@ async def test_group(who, _):
     # Bob finds everything in his own archive, without gaps, and with one query
     seqs = [int(x.get("seq")) for m in await bob.archive() if (x := m.find(f"{{{G}}}entry")) is not None and x.get("seq")]
     assert seqs == list(range(seqs[0], seqs[0] + len(seqs))), seqs
-    assert (await bob.spaces())[0][g].get("name") == "Balcony"
+    assert title((await bob.spaces())[0][g]) == "Balcony"
 
 
 async def test_group_devices(who, _):
@@ -502,25 +516,192 @@ async def test_group_devices(who, _):
     await say(tablet, g, "and my tablet", alice, laptop)
 
 
+def receipts(client):
+    """The IDs for which a server has said that they were delivered"""
+    return [x.get("id") for m in client.inbox for d in m.iterfind(f"{{{SR}}}delivered") for x in d.iterfind(f"{{{SR}}}message")]
+
+
+async def holds(client, id_, **query):
+    """Whether a message is (still) in the user's archive"""
+    return any(m.get("id") == id_ for m in await client.archive(**query))
+
+
+async def receipt(client, id_):
+    await client.wait(lambda m: m.find(f"{{{SR}}}delivered/{{{SR}}}message[@id='{id_}']") is not None, f"receipt for {id_}")
+
+
+async def test_delivery_chat(who, _):
+    """The cache is emptied once all devices have a message, and the server says that it was delivered"""
+    alice, bob, carol = [await who(u, h).setup() for u, h in (("alice", "a.test"), ("bob", "b.test"), ("carol", "a.test"))]
+    laptop = await who("bob", "b.test", "laptop").setup(first=False)
+    info = (await bob.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", bob.bare))[0]
+    assert info.find(f"{{*}}feature[@var='{SR}']") is not None
+    await alice.befriend(bob)
+    await alice.start(bob.bare)
+    ep = await alice.commit(bob.bare)
+    for d in (bob, laptop):
+        await d.at_epoch(alice.bare, ep)
+    for d in (alice, bob, laptop):
+        await d.manage()
+
+    id_ = await say(alice, bob.bare, "one", bob, laptop)
+    assert await holds(bob, id_)
+    await asyncio.sleep(6)
+    assert id_ not in receipts(alice), "a receipt before any device confirmed"
+    await bob.ack()
+    await receipt(alice, id_)
+    assert await holds(bob, id_), "deleted although one device has not confirmed it"
+    await laptop.ack()
+    assert not await holds(bob, id_), "still cached"
+
+    # Clients can't claim that something was delivered
+    alice.w.write(f"<message id='forged' to='{bob.bare}'><delivered xmlns='{SR}'><message id='x'/></delivered></message>".encode())
+    await refused(alice, "forged", "not-allowed")
+
+    # Not for strangers
+    await carol.start(bob.bare)
+    ep = await carol.commit(bob.bare)
+    for d in (bob, laptop):
+        await d.at_epoch(carol.bare, ep)
+    id2 = await say(carol, bob.bare, "hello stranger", bob, laptop)
+    await bob.ack()
+    await laptop.ack()
+    assert not await holds(bob, id2)
+    await asyncio.sleep(6)
+    assert id2 not in receipts(carol)
+
+    # Notes to oneself don't stay either
+    bob.w.write(f"<message type='chat' id='note' to='{bob.bare}'><body>x</body><store xmlns='{HINTS}'/></message>".encode())
+    await asyncio.sleep(1)
+    await bob.ack()
+    await laptop.ack()
+    assert not await holds(bob, "note"), [m.get("id") for m in await bob.archive()]
+
+    # A message for one device only
+    for_laptop = lambda i, device: f"<message type='chat' id='{i}' to='{bob.bare}'><single-device xmlns='{M}' id='{device}'/><body>x</body><store xmlns='{HINTS}'/></message>"
+    bob.w.write(for_laptop("s0", "nosuchdevice").encode())
+    await refused(bob, "s0", "item-not-found")
+    bob.inbox.clear()
+    bob.w.write(for_laptop("s1", laptop.id).encode())
+    await laptop.wait(lambda m: m.get("id") == "s1", "message for this device")
+    await asyncio.sleep(0.5)
+    assert not [m for m in bob.inbox if m.get("id") == "s1" or "s1" in [x.get("id") for x in m.iter()]]
+    assert await holds(laptop, "s1")
+    await laptop.ack()
+    assert not await holds(laptop, "s1")
+
+
+async def test_delivery_missed(who, _):
+    """A device is told if messages that it has not fetched were deleted, here because a stranger sent too many"""
+    alice, bob = await who("alice", "a.test").setup(), await who("bob", "b.test").setup()
+    laptop = await who("bob", "b.test", "laptop").setup(first=False)
+    for d in (bob, laptop):
+        await d.manage()
+    send = lambda i: alice.w.write(f"<message type='chat' id='{i}' to='{bob.bare}'><body>x</body><store xmlns='{HINTS}'/></message>".encode())
+    send("m0")
+    await bob.wait(lambda m: m.get("id") == "m0")
+    seen = await laptop.wait(lambda m: m.get("id") == "m0")
+    after = seen.find(f"{{{SID}}}stanza-id[@by='{bob.bare}']").get("id")
+    await bob.ack()
+    await laptop.ack()
+    await laptop.close()
+    for i in range(1, 15):
+        send(f"m{i}")
+    await bob.wait(lambda m: m.get("id") == "m14")
+    assert not await holds(bob, "m1") and await holds(bob, "m14"), [m.get("id") for m in await bob.archive()]
+    again = who("bob", "b.test", "laptop")
+    again.id, again.accepting = laptop.id, False
+    await again.connect()
+    await again.iq("get", f"<devices xmlns='{M}' device='{again.id}'/>")
+    query = f"<query xmlns='{MAM}'><set xmlns='{RSM}'><after>{after}</after></set></query>"
+    await again.fails("item-not-found", "set", query)
+    await again.archive()
+    await again.iq("set", query)
+
+
+async def test_delivery_space(who, _):
+    """The space learns how far members have got, and sends reports about reading to those named"""
+    alice, bob, carol = [await who(u, h).setup() for u, h in (("alice", "a.test"), ("bob", "b.test"), ("carol", "a.test"))]
+    await bob.manage()  # everything that arrives for the group counts
+    g = await group_of(alice, bob, carol)
+    id_ = await say(alice, g, "one", bob, carol)
+    e, _x = await bob.entry(g, lambda e, m: m.get("id") == id_)
+    seq = int(e.get("seq"))
+    positions = lambda: alice.iq("get", f"<positions xmlns='{SR}'/>", g)
+    of = lambda r, d: [int(p.get("seq")) for p in r[0] if p.get("jid") == d.bare]
+    await asyncio.sleep(2)
+    assert not of(await positions(), bob), "a position before a device confirmed"
+    await bob.ack()
+    for _ in range(50):
+        r = await positions()
+        if of(r, bob) == [seq]:
+            break
+        await asyncio.sleep(0.2)
+    assert of(r, bob) == [seq], ET.tostring(r)
+    assert not r[0].findall(f"{{*}}position/{{*}}missing")
+    # Clients can't report for their account
+    bob.w.write(f"<message id='forged' to='{g}'><delivered xmlns='{SR}' seq='1'/></message>".encode())
+    await refused(bob, "forged", "not-allowed")
+
+    carol.inbox.clear()
+    bob.inbox.clear()
+    def report(i):
+        data = alice.m("encrypt", conv=g, text=f"{channel_of(g)}|read", aad=b64(bytes([1, len(i)]) + i.encode()))["data"]
+        alice.w.write(f"<message type='groupchat' id='{i}' to='{channel_of(g)}'><encrypted xmlns='{M}'>{data}</encrypted>"
+                      f"<only-for xmlns='{G}'><account jid='{bob.bare}'/></only-for></message>".encode())
+    report("read1")
+    m = await bob.wait(lambda m: m.get("id") == "read1", "report")
+    assert m.find(f"{{{G}}}only-for") is not None and not list(m.find(f"{{{G}}}only-for")) and int(m.find(f"{{{G}}}entry").get("after")) >= seq
+    await asyncio.sleep(0.5)
+    assert not [m for m in carol.inbox if m.get("id") == "read1"]
+    assert await holds(bob, "read1") and not await holds(carol, "read1")
+    await bob.ack()
+
+    await alice.change(g, "<policy read-positions='false'/>")
+    assert len((await positions())[0]) == 0
+    report("read2")
+    await refused(alice, "read2", "not-allowed")
+
+
+async def test_group_info(who, _):
+    """Names and pictures are opaque to the servers; a group chat has one channel"""
+    alice, bob = await who("alice", "a.test").setup(), await who("bob", "b.test").setup()
+    g = await group_of(alice, bob)
+    s = await alice.state(g)
+    assert s.find("{*}policy").get("type") == "groupchat" and title(s) == "Balcony"
+    await alice.fails("not-allowed", "set", f"<change xmlns='{G}'><new-channel/></change>", g)
+    await alice.fails("bad-request", "set", f"<change xmlns='{G}'><info><name>readable</name></info></change>", g)
+    picture = sealed("a picture")
+    ref = "6f1c0de58a7b4e2f93d1a4c7705be812"
+    await alice.change(g, f"<picture id='{ref}'>{picture}</picture>")
+    carol = await who("carol", "b.test").setup()
+    r = await carol.iq("get", f"<picture xmlns='{G}' id='{ref}'/>", g)
+    assert r[0].text == picture
+    await carol.fails("item-not-found", "get", f"<picture xmlns='{G}' id='wrong'/>", g)
+    await alice.change(g, "<policy type='space'/>")
+    await alice.change(g, f"<new-channel>{det('second')}</new-channel>")
+    await alice.fails("not-allowed", "set", f"<change xmlns='{G}'><policy type='groupchat'/></change>", g)
+
+
 async def test_group_invitation(who, _):
     """Strangers are asked"""
     alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "a.test").setup()
-    r = (await alice.iq("set", f"<create xmlns='{G}' service='{SERVICE}'><info><name>Strangers</name></info><member jid='{bob.bare}'/><member jid='{carol.bare}'/><member jid='nobody@b.test'/></create>"))[0]
+    r = (await alice.iq("set", f"<create xmlns='{G}' service='{SERVICE}'>{det("Strangers")}<member jid='{bob.bare}'/><member jid='{carol.bare}'/><member jid='nobody@b.test'/></create>"))[0]
     g = r.get("jid")
     learn(r)
     assert {m.get("jid"): m.get("status") for m in r.findall("{*}member")} == {bob.bare: "invited", carol.bare: "invited", "nobody@b.test": "failed"}
     await alice.start(g)
     groups, r = await bob.spaces()
-    assert groups[g].get("status") == "invited" and groups[g].get("inviter") == alice.bare and groups[g].get("name") == "Strangers"
+    assert groups[g].get("status") == "invited" and groups[g].get("inviter") == alice.bare and title(groups[g]) == "Strangers" and groups[g].get("type") == "groupchat"
     expires = datetime.datetime.fromisoformat(groups[g].get("expires"))
     assert 5 < (expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds() < 9, expires
     ver = r.get("ver")
     await bob.fails("item-not-found", "get", f"<state xmlns='{G}'/>", g)
     # A client can't go around its account server
     await bob.fails("forbidden", "set", f"<accept xmlns='{G}'/>", g)
-    await bob.iq("set", f"<accept xmlns='{G}' space='{g}' name='Bobby'/>")
+    await bob.iq("set", f"<accept xmlns='{G}' space='{g}'/>")
     e, m = await alice.entry(g, lambda e, m: e.find("{*}change/{*}add[@jid='%s']" % bob.bare) is not None)
-    assert e.find("{*}change/{*}add").get("name") == "Bobby" and e.get("actor") == alice.bare
+    assert e.find("{*}change/{*}add").get("name") is None and e.get("actor") == alice.bare
     ep = await alice.commit(g)
     await bob.at_epoch(g, ep)
     await say(bob, g, "thanks", alice)
@@ -549,7 +730,7 @@ async def test_group_link(who, _):
     await bob.fails("item-not-found", "get", f"<preview xmlns='{G}' token='wrong'/>", g)
     await bob.fails("item-not-found", "get", f"<preview xmlns='{G}' token='wrong'/>", "doesnotexist@" + SERVICE)
     p = (await bob.iq("get", f"<preview xmlns='{G}' token='{token}'/>", g))[0]
-    assert p.get("members") == "1" and p.find("{*}info/{*}name").text == "Balcony"
+    assert p.get("members") == "1" and title(p) == "Balcony" and p.get("type") == "groupchat"
     await bob.fails("item-not-found", "set", f"<join xmlns='{G}' space='{g}' token='wrong'/>")
     r = await bob.iq("set", f"<join xmlns='{G}' space='{g}' token='{token}'/>")
     assert r[0].get("status") == "member"
@@ -594,10 +775,10 @@ async def test_group_roles(who, _):
     await bob.fails("forbidden", "set", f"<change xmlns='{G}'><role jid='{bob.bare}' role='owner'/></change>", g)
     # all or nothing
     before = await alice.state(g)
-    await alice.fails("item-not-found", "set", f"<change xmlns='{G}'><info><name>X</name></info><role jid='nobody@a.test' role='admin'/></change>", g)
+    await alice.fails("item-not-found", "set", f"<change xmlns='{G}'>{det("X")}<role jid='nobody@a.test' role='admin'/></change>", g)
     after = await alice.state(g)
-    assert after.get("version") == before.get("version") and after.find("{*}info/{*}name").text == "Balcony"
-    r = await alice.change(g, f"<role jid='{bob.bare}' role='admin'/><info><name>Roof</name></info>")
+    assert after.get("version") == before.get("version") and title(after) == "Balcony"
+    r = await alice.change(g, f"<role jid='{bob.bare}' role='admin'/>{det("Roof")}")
     v = int(r.get("version"))
     e, _ = await carol.entry(g, lambda e, m: e.get("version") == str(v))
     assert len(e.find("{*}change")) == 2
@@ -609,7 +790,7 @@ async def test_group_roles(who, _):
     for x in (f"<remove jid='{alice.bare}'/>", f"<ban jid='{alice.bare}'/>", f"<role jid='{carol.bare}' role='admin'/>", "<delete/>"):
         await bob.fails("forbidden", "set", f"<change xmlns='{G}'>{x}</change>", g)
     s = await alice.state(g, f" since='{v - 1}'")
-    assert [c.get("version") for c in s.findall("{*}change")] == [str(v)] and s.find("{*}info") is None
+    assert [c.get("version") for c in s.findall("{*}change")] == [str(v)] and s.find("{*}details") is None
     # the owner leaves, the admin takes over
     await alice.iq("set", f"<leave xmlns='{G}' space='{g}'/>")
     e, _ = await carol.entry(g, lambda e, m: e.find("{*}change/{*}remove") is not None)
@@ -629,18 +810,12 @@ async def test_group_roles(who, _):
 
 
 async def test_group_messages(who, _):
-    """Positions, moderation, short-lived messages, forged elements, settings"""
+    """Moderation, short-lived messages, forged elements"""
     alice, bob = await who("alice", "a.test").setup(), await who("bob", "b.test").setup()
     g = await group_of(alice, bob)
     id_ = await say(bob, g, "something bad", alice)
     e, m = await alice.entry(g, lambda e, m: m.get("id") == id_)
     seq, sid = int(e.get("seq")), m.find(f"{{{SID}}}stanza-id[@by='{g}']").get("id")
-    bob.w.write(f"<message type='groupchat' id='p1' to='{channel_of(g)}'><position xmlns='{G}' delivered='{seq}' displayed='{seq - 1}'/></message>".encode())
-    e, m = await alice.entry(g, lambda e, m: m.find(f"{{{G}}}positions") is not None)
-    assert m.find(f"{{{G}}}positions")[0].attrib == {"jid": bob.bare, "delivered": str(seq), "displayed": str(seq - 1)}
-    r = (await alice.iq("get", f"<positions xmlns='{G}'/>", channel_of(g)))[0]
-    assert r[0].get("delivered") == str(seq)
-
     # A new policy applies to later messages only
     assert e.get("expire") is None
     c = channel_of(g).split("/")[1]
@@ -652,7 +827,7 @@ async def test_group_messages(who, _):
 
     typing, _ = bob.message(g, "typing", hint="no-store")
     e, _ = await alice.entry(g, lambda e, m: m.get("id") == typing)
-    assert e.get("seq") is None and e.get("actor") == bob.bare
+    assert e.get("seq") is None and e.get("actor") == bob.bare and int(e.get("after")) >= seq
 
     data = bob.m("encrypt", conv=g, text=f"{channel_of(g)}|forged", aad=b64(b"\x01\x01f"))["data"]
     bob.sent["f"] = "forged"
@@ -667,16 +842,17 @@ async def test_group_messages(who, _):
     mod = f"<moderate xmlns='urn:xmpp:message-moderate:1' id='{sid}'><retract xmlns='urn:xmpp:message-retract:1'/><reason>no</reason></moderate>"
     await bob.fails("forbidden", "set", mod, channel_of(g))
     await alice.iq("set", mod, channel_of(g))
-    await bob.entry(g, lambda e, m: m.find("{urn:xmpp:message-retract:1}retract") is not None)
+    _x, retraction = await bob.entry(g, lambda e, m: m.find("{urn:xmpp:message-retract:1}retract") is not None)
+    assert not [x for x in retraction.iter() if x.tag.endswith("reason")]
+    # A message that the space does not know any more can be deleted, too
+    await alice.iq("set", mod.replace(sid, "gone-long-ago"), channel_of(g))
+    await bob.entry(g, lambda e, m: m.find("{urn:xmpp:message-retract:1}retract[@id='gone-long-ago']") is not None)
     for d in (alice, bob):
         old = [m for m in await d.archive() if m.get("id") == id_]
         assert len(old) == 1 and old[0].find(f"{{{M}}}encrypted") is None and old[0].find(f"{{{G}}}entry").get("deleted") == "true"
     old = [m for m in await alice.archive(to=g) if m.get("id") == id_]
     assert old[0].find(f"{{{M}}}encrypted") is None and old[0].find(f"{{{G}}}entry").get("seq") == str(seq)
 
-    await bob.iq("set", f"<space xmlns='{G}' jid='{g}'><settings><mute xmlns='x:y'/></settings></space>")
-    n = await bob.wait(lambda m: m.find(f"{{{G}}}spaces") is not None and m.find(".//{x:y}mute") is not None, "settings")
-    assert n.get("type") == "headline" and (await bob.spaces())[0][g].find(".//{x:y}mute") is not None
     # Bob only gets what happened since he is a member
     since = int((await bob.state(g)).find("{*}member[@jid='%s']" % bob.bare).get("since"))
     seqs = [int(m.find(f"{{{G}}}entry").get("seq")) for m in await bob.archive(to=g)]
@@ -822,7 +998,7 @@ def cid(address):
 
 def named(el, tag, **attrs):
     """The elements in an entry, change or state with this name and these attributes"""
-    return [x for x in el.iter(f"{{{G}}}{tag}") if all(x.get(k) == v for k, v in attrs.items())]
+    return [x for x in el.iter(f"{{{G}}}{tag}") if all((title(x) if k == "name" else x.get(k)) == v for k, v in attrs.items())]
 
 
 def canonical(el):
@@ -833,7 +1009,7 @@ async def community(alice, *others, channels, policy=""):
     """A space with several channels, with the MLS groups for all of them. Returns the space and the addresses."""
     for o in others:
         await alice.befriend(o)
-    r = (await alice.iq("set", f"<create xmlns='{G}' service='{SERVICE}'><info><name>Club</name></info><policy {policy}/>{channels}"
+    r = (await alice.iq("set", f"<create xmlns='{G}' service='{SERVICE}'>{det("Club")}<policy {policy}/>{channels}"
                         + "".join(f"<member jid='{o.bare}'/>" for o in others) + "</create>"))[0]
     g, addresses = r.get("jid"), learn(r)
     for o in others:
@@ -868,7 +1044,7 @@ async def listed(device, g, test, what="entry in the list"):
 
 async def private_channel(alice, g, name, *others):
     """Alice creates a private channel with others and its MLS group"""
-    r = await alice.change(g, f"<new-channel name='{name}' private='true'>" + "".join(f"<account jid='{o.bare}'/>" for o in others) + "</new-channel>")
+    r = await alice.change(g, f"<new-channel private='true'>{det(name)}" + "".join(f"<account jid='{o.bare}'/>" for o in others) + "</new-channel>")
     c = r.find("{*}channel")
     p = f"{g}/{c.get('id')}"
     assert c.attrib == {"id": cid(p), "private": "true", "version": "1"}, c.attrib
@@ -900,16 +1076,16 @@ async def test_channels(who, _):
     """Several open channels share a log and an MLS group"""
     alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "b.test").setup()
     # At least one channel has to be open, and IDs come from the space
-    for bad in ("<channel private='true'/>", "<channel id='abcdefgh'/>", "<channel><blocked jid='x@y'/></channel>", "<channel admit='member'/>"):
+    for bad in ("<channel private='true'/>", "<channel id='short'/>", "<channel name='readable'/>", "<channel><blocked jid='x@y'/></channel>", "<channel admit='member'/>"):
         await alice.fails("bad-request", "set", f"<create xmlns='{G}' service='{SERVICE}'>{bad}</create>")
-    g, (news, play) = await community(alice, bob, channels="<channel name='news' send='admin' position='10'/><channel name='play' category='Fun' position='20'/>", policy="join='open'")
+    g, (news, play) = await community(alice, bob, channels=f"<channel send='admin'>{det('news')}</channel><channel>{det('play')}</channel>", policy="join='open'")
     e = (await alice.spaces())[0][g]
-    assert [dict(c.attrib) for c in sorted(e.findall("{*}channel"), key=lambda c: c.get("name"))] == [
-        {"id": cid(news), "name": "news", "send": "admin", "position": "10"}, {"id": cid(play), "name": "play", "category": "Fun", "position": "20"}]
+    assert e.get("type") == "space" and [(title(c), dict(c.attrib)) for c in sorted(e.findall("{*}channel"), key=title)] == [
+        ("news", {"id": cid(news), "send": "admin"}), ("play", {"id": cid(play)})]
     assert canonical((await bob.spaces())[0][g]) == canonical(e)
     s = await bob.state(g)
     first = named(s, "channel", id=cid(news))[0]
-    assert dict(first.attrib) == {"id": cid(news), "name": "news", "send": "admin", "position": "10", "expire": "0"}, first.attrib
+    assert dict(first.attrib) == {"id": cid(news), "send": "admin", "expire": "0"} and title(first) == "news", first.attrib
     assert s.find("{*}policy").get("create-channels") == "admin"
 
     start = int(s.get("seq"))
@@ -928,46 +1104,35 @@ async def test_channels(who, _):
     # Not to the space itself, and changes not to a channel
     alice.w.write(f"<message type='groupchat' id='bare' to='{g}'><body>x</body></message>".encode())
     await refused(alice, "bare", "bad-request")
-    await alice.fails("bad-request", "set", f"<change xmlns='{G}'><info><name>X</name></info></change>", play)
+    await alice.fails("bad-request", "set", f"<change xmlns='{G}'>{det("X")}</change>", play)
     await alice.fails("bad-request", "get", f"<state xmlns='{G}'/>", play)
     await alice.fails("bad-request", "get", f"<state xmlns='{M}'/>", play)
-    await alice.fails("bad-request", "get", f"<positions xmlns='{G}'/>", g)
-    await alice.fails("item-not-found", "get", f"<positions xmlns='{G}'/>", f"{g}/doesnotexist")
-
-    # Positions are per channel
-    bob.w.write(f"<message type='groupchat' id='p1' to='{play}'><position xmlns='{G}' displayed='{start + 1}'/></message>".encode())
-    e, m = await alice.entry(play, lambda e, m: m.find(f"{{{G}}}positions") is not None)
-    assert len((await alice.iq("get", f"<positions xmlns='{G}'/>", play))[0]) == 1 and len((await alice.iq("get", f"<positions xmlns='{G}'/>", news))[0]) == 0
-
-    # Settings for the space and for a channel, each kept when the other is changed
-    await bob.iq("set", f"<space xmlns='{G}' jid='{g}'><settings><a xmlns='x:y'/></settings></space>")
-    await bob.iq("set", f"<space xmlns='{G}' jid='{g}'><channel id='{cid(play)}'><settings><b xmlns='x:y'/></settings></channel></space>")
-    await bob.fails("item-not-found", "set", f"<space xmlns='{G}' jid='{g}'><channel id='doesnotexist'><settings/></channel></space>")
-    e = (await bob.spaces())[0][g]
-    assert e.find("{*}settings/{x:y}a") is not None and named(e, "channel", id=cid(play))[0].find("{*}settings/{x:y}b") is not None
+    # The numbers belong to a log, so those of open channels are requested from the space
+    await alice.fails("bad-request", "get", f"<positions xmlns='{SR}'/>", play)
+    await alice.fails("item-not-found", "get", f"<positions xmlns='{SR}'/>", f"{g}/doesnotexist")
 
     # A new channel is one entry and no MLS operation. By default, only admins can create one.
     ep = alice.epoch(g)
-    await bob.fails("forbidden", "set", f"<change xmlns='{G}'><new-channel name='mine'/></change>", g)
+    await bob.fails("forbidden", "set", f"<change xmlns='{G}'><new-channel/></change>", g)
     await alice.change(g, "<policy create-channels='member'/>")
-    r = await bob.change(g, "<new-channel name='mine' topic='all of it'/><new-channel name='second'/>")
+    r = await bob.change(g, f"<new-channel>{det('mine')}</new-channel><new-channel id='secondch'>{det('second')}</new-channel>")
+    await alice.fails("conflict", "set", f"<change xmlns='{G}'><new-channel id='secondch'/></change>", g)
     mine, second = [f"{g}/{c.get('id')}" for c in r.findall("{*}channel")]
     assert r.find("{*}channel").get("version") is None
     e, m = await alice.entry(g, lambda e, m: named(e, "new-channel", id=cid(mine)))
-    assert m.get("from") == g and dict(named(e, "new-channel")[0].attrib) == {"id": cid(mine), "name": "mine", "topic": "all of it"} and e.get("version") == r.get("version")
+    assert m.get("from") == g and dict(named(e, "new-channel")[0].attrib) == {"id": cid(mine)} and title(named(e, "new-channel")[0]) == "mine" and e.get("version") == r.get("version")
     await say(alice, mine, "hello", bob)
     assert alice.epoch(g) == ep and bob.epoch(g) == ep
     await listed(bob, g, lambda s: len(named(s, "channel")) == 4)
     # but members can't change or delete channels
-    for x in (f"<channel id='{cid(mine)}' name='x'/>", f"<delete-channel id='{cid(mine)}'/>"):
+    for x in (f"<channel id='{cid(mine)}'>{det('x')}</channel>", f"<delete-channel id='{cid(mine)}'/>"):
         await bob.fails("forbidden", "set", f"<change xmlns='{G}'>{x}</change>", g)
-    await alice.change(g, f"<channel id='{cid(mine)}' name='ours' topic='' send='member'/>")
+    await alice.change(g, f"<channel id='{cid(mine)}' send='member'>{det('ours')}</channel>")
     e, _x = await bob.entry(g, lambda e, m: named(e, "channel", id=cid(mine)))
-    assert dict(named(e, "channel")[0].attrib) == {"id": cid(mine), "name": "ours", "topic": ""}
-    e = await listed(bob, g, lambda s: named(s, "channel", name="ours"))
-    assert named(e, "channel", name="ours")[0].get("topic") is None
+    assert dict(named(e, "channel")[0].attrib) == {"id": cid(mine)} and title(named(e, "channel")[0]) == "ours"
+    await listed(bob, g, lambda s: named(s, "channel", name="ours"))
     await alice.fails("not-allowed", "set", f"<change xmlns='{G}'><channel id='{cid(mine)}' private='true'/></change>", g)
-    await alice.fails("item-not-found", "set", f"<change xmlns='{G}'><channel id='doesnotexist' name='x'/></change>", g)
+    await alice.fails("item-not-found", "set", f"<change xmlns='{G}'><channel id='doesnotexist'/></change>", g)
 
     # The archive of a single channel, in pages, forwards and backwards
     for i in range(5):
@@ -990,7 +1155,7 @@ async def test_channels(who, _):
     await carol.iq("set", f"<join xmlns='{G}' space='{g}'/>")
     await alice.entry(g, lambda e, m: named(e, "add", jid=carol.bare))
     await carol.at_epoch(g, await alice.commit(g))
-    await listed(carol, g, lambda s: {c.get("name") for c in named(s, "channel")} == {"news", "play", "ours", "second"})
+    await listed(carol, g, lambda s: {title(c) for c in named(s, "channel")} == {"news", "play", "ours", "second"})
     await say(carol, second, "all channels", alice, bob)
 
     # Deleting a channel empties its messages without a gap
@@ -1015,7 +1180,7 @@ async def test_private_channel(who, _):
     """A private channel has its own log and MLS group, and others can't tell that it exists"""
     alice, bob = await who("alice", "a.test").setup(), await who("bob", "b.test").setup()
     carol, dave = await who("carol", "b.test").setup(), await who("dave", "a.test").setup()
-    g = await group_of(alice, bob, carol, dave)
+    g = await group_of(alice, bob, carol, dave, policy="type='space'")
     before = (await alice.state(g)).get("version")
     p = await private_channel(alice, g, "surprise", bob)
     assert (await alice.state(g)).get("version") == before
@@ -1026,7 +1191,7 @@ async def test_private_channel(who, _):
 
     # Carol gets the same answer as for a channel that doesn't exist, whatever she asks
     none = f"{g}/{'x' * 12}"
-    requests = [("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>"), ("get", f"<state xmlns='{G}'/>"), ("get", f"<positions xmlns='{G}'/>"),
+    requests = [("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>"), ("get", f"<state xmlns='{G}'/>"), ("get", f"<positions xmlns='{SR}'/>"),
                 ("get", f"<state xmlns='{M}'/>"), ("get", f"<parameters xmlns='{M}'/>"), ("set", f"<commit xmlns='{M}' epoch='1'/>"), ("set", f"<reset xmlns='{M}' group-id='AAAA'/>"),
                 ("get", f"<query xmlns='{MAM}'/>"), ("set", f"<query xmlns='{MAM}'/>"), ("get", f"<call xmlns='{C}'/>"), ("set", f"<join xmlns='{C}'/>"),
                 ("set", f"<change xmlns='{G}'><new-link/></change>"), ("set", "<moderate xmlns='urn:xmpp:message-moderate:1' id='x'/>"), ("get", "<nonsense xmlns='x:y'/>")]
@@ -1063,7 +1228,7 @@ async def test_private_channel(who, _):
         e, m = await d.entry(p, lambda e, m: named(e, "admit", jid=carol.bare))
         assert e.get("seq") == "4" and len(m.findall(f"{{{M}}}proposals/{{{M}}}proposal")) == 1
         full = named(e, "channel")[0]
-        assert {a.get("jid"): a.get("since") for a in named(full, "account")} == {alice.bare: "1", bob.bare: "1", carol.bare: "4"} and full.get("name") == "surprise"
+        assert {a.get("jid"): a.get("since") for a in named(full, "account")} == {alice.bare: "1", bob.bare: "1", carol.bare: "4"} and title(full) == "surprise"
     ep = await alice.commit(p)
     await carol.at_epoch(p, ep)
     await say(carol, p, "found out", alice, bob)
@@ -1081,7 +1246,7 @@ async def test_private_channel(who, _):
     await say(laptop, p, "from the laptop", bob, carol)
 
     # Members can admit others if the channel allows it
-    await alice.change(g, f"<channel id='{cid(p)}' admit='member' name='party'/>")
+    await alice.change(g, f"<channel id='{cid(p)}' admit='member'>{det('party')}</channel>")
     await listed(bob, g, lambda s: named(s, "channel", id=cid(p), name="party", admit="member"))
     await bob.change(g, f"<admit channel='{cid(p)}' jid='{dave.bare}'/>")
     await dave.entry(p, lambda e, m: named(e, "admit", jid=dave.bare))
@@ -1103,11 +1268,11 @@ async def test_private_channel(who, _):
     e, m = await bob.entry(g, lambda e, m: named(e, "channel", id=cid(q)), "notice for admins")
     assert m.get("from") == g and e.get("seq") is None and len(named(e, "account")) == 2
     el = named(await bob.state(g), "channel", id=cid(q))[0]
-    assert el.get("seq") is None and el.get("version") == "1" and el.get("name") == "board"
+    assert el.get("seq") is None and el.get("version") == "1" and title(el) == "board"
     assert named(await alice.state(g), "channel", id=cid(q))[0].get("seq") is not None
     assert not named((await bob.spaces())[0][g], "channel", id=cid(q)), "in the list of an admin who can't read it"
-    assert (await bob.state(q))[0].get("name") == "board"
-    for xml in (f"<state xmlns='{M}'/>", f"<positions xmlns='{G}'/>"):
+    assert title((await bob.state(q))[0]) == "board"
+    for xml in (f"<state xmlns='{M}'/>", f"<positions xmlns='{SR}'/>"):
         await bob.fails("item-not-found", "get", xml, q)
     await bob.fails("item-not-found", "set", f"<query xmlns='{MAM}'/>", q)
     mid, _x = bob.message(p, "x", data="AAAA")
@@ -1161,7 +1326,7 @@ async def test_private_channel(who, _):
 async def test_channel_ban(who, _):
     alice, bob = await who("alice", "a.test").setup(), await who("bob", "b.test").setup()
     carol, dave = await who("carol", "b.test").setup(), await who("dave", "a.test").setup()
-    g = await group_of(alice, bob, carol, dave)
+    g = await group_of(alice, bob, carol, dave, policy="type='space'")
     p = await private_channel(alice, g, "secret", bob, carol)
     x = lambda name, d, c=p: f"<{name} channel='{cid(c)}' jid='{d.bare}'/>"
     change = lambda xml: f"<change xmlns='{G}'>{xml}</change>"
@@ -1226,7 +1391,7 @@ async def test_channel_ban(who, _):
 
 async def test_posting_block(who, _):
     alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "b.test").setup()
-    g, (one, two) = await community(alice, bob, carol, channels="<channel name='one'/><channel name='two'/>")
+    g, (one, two) = await community(alice, bob, carol, channels=f"<channel>{det('one')}</channel><channel>{det('two')}</channel>")
     p = await private_channel(alice, g, "private", bob)
     x = lambda name, d, c: f"<{name} channel='{cid(c)}' jid='{d.bare}'/>"
     change = lambda xml: f"<change xmlns='{G}'>{xml}</change>"
@@ -1247,10 +1412,7 @@ async def test_posting_block(who, _):
     await say(alice, one, "readable", bob)
     assert [c.get("id") for c in named(await carol.state(g), "channel") if named(c, "blocked", jid=bob.bare)] == [cid(one)]
     assert named(await bob.state(p), "blocked", jid=bob.bare)
-    # Read positions and commits still work
-    seq = (await bob.state(g)).get("seq")
-    bob.w.write(f"<message type='groupchat' id='p' to='{one}'><position xmlns='{G}' displayed='{seq}'/></message>".encode())
-    await alice.entry(one, lambda e, m: m.find(f"{{{G}}}positions") is not None)
+    # Commits still work
     await alice.at_epoch(g, await bob.commit(g))
     await carol.at_epoch(g, bob.epoch(g))
     # Nothing new, no entry
@@ -1289,7 +1451,7 @@ async def test_posting_block(who, _):
 async def test_restart_channels(who, servers):
     """Private channels survive a restart, and gaps in their logs are filled"""
     alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "b.test").setup()
-    g = await group_of(alice, bob, carol)
+    g = await group_of(alice, bob, carol, policy="type='space'")
     p = await private_channel(alice, g, "one", bob)
     q = await private_channel(alice, g, "two", bob, carol)
     await say(alice, p, "before", bob)
@@ -1298,7 +1460,7 @@ async def test_restart_channels(who, servers):
     await alice.change(g, f"<remove jid='{carol.bare}'/>")  # is in all three logs
     await bob.entry(q, lambda e, m: named(e, "exclude", jid=carol.bare))
     await asyncio.sleep(0.5)  # until everybody has confirmed that, which is stored as well
-    await alice.change(g, f"<channel id='{cid(p)}' topic='x'/><channel id='{cid(q)}' topic='y'/>")
+    await alice.change(g, f"<channel id='{cid(p)}'>{det('x')}</channel><channel id='{cid(q)}'>{det('y')}</channel>")
     before = canonical(await alice.state(g))
     await alice.close()
     servers["a.test"].stop()
@@ -1326,8 +1488,8 @@ async def test_restart_channels(who, servers):
     await bob.close()
     servers["b.test"].stop()
     ids = [await say(alice, p, f"missed {i}", alice) for i in range(3)]
-    await alice.change(g, f"<channel id='{cid(p)}' name='renamed'/><delete-channel id='{cid(q)}'/>")
-    r = await alice.change(g, f"<new-channel name='new' private='true'><account jid='{bob.bare}'/></new-channel>")
+    await alice.change(g, f"<channel id='{cid(p)}'>{det('renamed')}</channel><delete-channel id='{cid(q)}'/>")
+    r = await alice.change(g, f"<new-channel private='true'>{det('new')}<account jid='{bob.bare}'/></new-channel>")
     new = f"{g}/{r[0].get('id')}"
     harness.private_channels.add(new)
     servers["b.test"].start()
@@ -1335,7 +1497,7 @@ async def test_restart_channels(who, servers):
     bob2.accepting = False
     await bob2.connect()
     # The server looks for what it has missed by itself after the start
-    s = await listed(bob2, g, lambda s: {c.get("name") for c in named(s, "channel")} == {None, "renamed", "new"}, "right channels")
+    s = await listed(bob2, g, lambda s: {title(c) for c in named(s, "channel")} == {None, "renamed", "new"}, "right channels")
     last = int((await alice.state(p))[0].get("seq"))
     for _ in range(50):
         seqs = await seqs_in(bob2, p)
@@ -1551,7 +1713,7 @@ async def test_calls_reset(who, _):
 async def test_calls_channels(who, _):
     """Calls in two channels at once, a posting block during a call, and the end of a channel"""
     alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "b.test").setup()
-    g, (one, two) = await community(alice, bob, carol, channels="<channel name='one'/><channel name='two'/>")
+    g, (one, two) = await community(alice, bob, carol, channels=f"<channel>{det('one')}</channel><channel>{det('two')}</channel>")
     p = await private_channel(alice, g, "private", bob)
     x = lambda name, d, c: f"<{name} channel='{cid(c)}' jid='{d.bare}'/>"
     sessions, ids = {}, {}

@@ -11,6 +11,7 @@ G, M = "urn:xmpp:groups:1", "urn:xmpp:mls:0"
 MAM, RSM, SID, HINTS = "urn:xmpp:mam:2", "http://jabber.org/protocol/rsm", "urn:xmpp:sid:0", "urn:xmpp:hints"
 SE = "urn:ietf:params:xml:ns:xmpp-stanzas"
 C, GC = "urn:xmpp:calls:0", "urn:xmpp:group-calls:2"
+SR, SM = "urn:xmpp:server-receipts:0", "urn:xmpp:sm:3"
 RC = "urn:xmpp:recovery-code:0"
 LIVEKIT_SECRET = "a-secret-for-tests-with-32-characters"
 IPS = {"a.test": "127.0.0.1", "b.test": "127.0.0.2"}
@@ -60,6 +61,11 @@ mls_external_commits_per_hour = 6
 group_service_position_interval = 1
 account_groups_startup_check = 1
 mls_dormant_days = 0.00004 -- 3.5 seconds
+archive_expires_after = "30d"
+mls_report_interval = 1
+mls_cache_stranger_messages = 10
+account_groups_stored_delay = 1
+account_groups_stored_interval = 2
 group_service_invite_days = 0.0001 -- 8.6 seconds
 {livekit_options}
 group_calls_lease = 4
@@ -195,6 +201,7 @@ class Client:
         self.user, self.host = jid.split("@")
         self.full = f"{jid}/{resource}"
         self.pending, self.inbox, self.on_message, self.arrived = {}, [], [], asyncio.Event()
+        self.sm, self.handled, self.token = asyncio.Event(), 0, None
 
     async def connect(self, presence=True):
         for _ in range(100):
@@ -212,6 +219,18 @@ class Client:
         if presence:
             self.w.write(b"<presence/>")
         return self
+
+    async def manage(self):
+        """Turns on stream management. Nothing is acknowledged before ack() is called."""
+        self.w.write(f"<enable xmlns='{SM}' resume='true'/>".encode())
+        await asyncio.wait_for(self.sm.wait(), 10)
+        return self
+
+    async def ack(self):
+        """Confirms everything that has arrived"""
+        await asyncio.sleep(0.5)
+        self.w.write(f"<a xmlns='{SM}' h='{self.handled}'/>".encode())
+        await asyncio.sleep(0.5)
 
     async def open(self):
         self.parser, self.depth, self.ready = ET.XMLPullParser(["start", "end"]), 0, []
@@ -235,6 +254,13 @@ class Client:
             while True:
                 el = await self.next()
                 kind = el.tag.split("}")[1]
+                if el.tag.startswith("{" + SM):
+                    if kind in ("enabled", "resumed"):
+                        self.handled, self.token = 0 if kind == "enabled" else self.handled, el.get("id") or self.token
+                        self.sm.set()
+                    continue
+                if self.sm.is_set() and kind in ("iq", "message", "presence"):
+                    self.handled += 1
                 if kind == "iq" and el.get("type") in ("result", "error"):
                     f, then = self.pending.pop(el.get("id"), (None, None))
                     if then and el.get("type") == "result":

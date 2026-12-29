@@ -629,6 +629,17 @@ local function handle_devices_changed(username, from)
 	return true;
 end
 
+-- Cache and delivery receipts ------------------------------------------------------------
+
+local message_cache = module:require "mod_mls/mls_cache";
+message_cache.setup(function (username)
+	local active, account = {}, load_account(username);
+	for id, device in pairs(account.devices) do
+		if device.status == "active" then active[id] = true; end
+	end
+	return active, next(account.devices) ~= nil or next(account.removed) ~= nil;
+end);
+
 -- Dispatcher --------------------------------------------------------------------------
 
 local server_requests = { ["set:claim"] = true, ["set:devices-changed"] = true, ["set:release"] = true };
@@ -748,4 +759,5 @@ module:hook_global("user-deleted", function (event)
 		loaded_chats:set(username.."/"..other, nil);
 	end
 	for _, store in ipairs { accounts, chat_index, outbox } do store:set(username, nil); end
+	message_cache.remove_user(username);
 end);

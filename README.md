@@ -2,7 +2,7 @@
 
 Server side of the draft XEPs *MLS End-to-End Encryption* (`urn:xmpp:mls:0`, 0.0.9), *Account-Based Group Chat* (`urn:xmpp:groups:1`, 0.0.8), *One-on-One Calls* (`urn:xmpp:calls:0`, 0.0.3), *Group Calls* (`urn:xmpp:group-calls:2`, 0.0.5) and *Account Recovery Code* (`urn:xmpp:recovery-code:0`, 0.0.3).
 
-A space has members, roles and rules, and one or more channels. Open channels are for all members, private channels for some of them. A plain group chat is a space with one channel.
+A space has members, roles and rules, and one or more channels. Open channels are for all members, private channels for some of them. A group chat is a space of the type 'groupchat', which has exactly one channel.
 
 | Module | Where it is loaded | What it does |
 |---|---|---|
@@ -18,7 +18,7 @@ A space has members, roles and rules, and one or more channels. Open channels ar
 
 **Mail:** this branch also contains two modules for the draft XEP *Mail Topics*, which builds on MLS too. They are described in [MAIL.md](MAIL.md) and can be left out. **The way this draft uses cryptography has not been reviewed by a cryptographer**, so don't use it for anything confidential yet.
 
-Some changes from later versions are already in, see [SPEC-NOTES.md](SPEC-NOTES.md). **When you update, the server deletes the stored backups of identity keys** (`<recovery/>`) and the names of devices, as newer versions of *MLS End-to-End Encryption* demand. This can't be undone.
+Some changes from later versions are already in, among them encrypted names and pictures, the message cache and *Server Delivery Receipts* (`urn:xmpp:server-receipts:0`, 0.0.11), see [SPEC-NOTES.md](SPEC-NOTES.md). Clients have to support these too: readable names are now rejected. **The server now deletes a message from a user's archive once all of their devices have confirmed it** (for accounts with MLS devices). **When you update, the server deletes the stored backups of identity keys** (`<recovery/>`) and the names of devices, as newer versions of *MLS End-to-End Encryption* demand. This can't be undone.
 
 Clients have to follow the same versions of these documents. This is a first version, tested only with a test client. Try it on a test server before a real one, and see "Not tested" and "Not implemented" below.
 
@@ -45,13 +45,13 @@ services:
       PROSODY_VIRTUAL_HOSTS: example.org
       PROSODY_COMPONENTS: groups.example.org:group_service
       PROSODY_ENABLE_MODULES: mam,mls,account_groups
-      PROSODY_ARCHIVE_EXPIRY_DAYS: "60"
+      PROSODY_ARCHIVE_EXPIRY_DAYS: "30"
 ```
 
 - If you already have a Dockerfile based on that image, put the first part of ours, up to `cargo build`, at its top, and the lines from `COPY --from=build` on after your own `FROM`.
 - To update, run `docker compose build --pull` and `docker compose up -d`. This takes the newest state of the `main` branch. To stay on one version, replace `#main` with `#` and a full commit ID.
 - If you already run the official image, keep your volumes and settings. Replace `image:` with `build:`, and add the component and the modules to your existing values. Back up the data first.
-- The image deletes archived messages after 7 days unless `PROSODY_ARCHIVE_EXPIRY_DAYS` says otherwise. A device that is offline for longer misses them.
+- Set `PROSODY_ARCHIVE_EXPIRY_DAYS` to the same number as `mls_cache_days` (30). The image's default is 7, and a device that is offline for longer then misses messages.
 - `groups.example.org` needs a DNS record and a certificate, like a MUC component.
 - With one virtual host, the image serves large MLS objects of both names at `https://example.org:5281/`. Behind a reverse proxy, put `http_external_url = "https://example.org/"` in a file in `/etc/prosody/conf.d/`, above any `VirtualHost` line, and forward `/mls` and `/mls-groups`.
 - Your own modules still go into `/etc/prosody/modules`. If you set `PROSODY_PLUGIN_PATHS` yourself, include `/usr/local/share/prosody-mls-groups`.
@@ -68,6 +68,7 @@ Needs Prosody 0.12 or 13 and `mod_mam`. SQL storage is advisable, because Prosod
 ```lua
 plugin_paths = { "/etc/prosody/modules" }
 mls_native_library = "/usr/local/lib/prosody/xmpp_mls.so"
+archive_expires_after = "30d" -- the same as mls_cache_days
 
 VirtualHost "example.org"
     modules_enabled = { "mls", "account_groups" }   -- in addition to your others
@@ -163,11 +164,13 @@ Defaults are in brackets.
 
 **`mod_mls` and `mod_group_service`:** `mls_native_library` (otherwise `require "xmpp_mls"`), `mls_inline_limit` (65536 bytes; larger objects go over HTTP), `mls_max_blob_size` (4 MiB), `mls_blob_lifetime_days` (30), `mls_commit_retention_days` (90), `mls_external_commits_per_hour` (6), `mls_iq_timeout` (30 s).
 
-**`mod_mls`:** `mls_dormant_days` (60), `mls_max_devices` (20), `mls_max_key_packages` (200), `mls_allow_strangers` (true), `mls_claims_per_hour` (30 per requesting account), `mls_space_claims_per_hour` (300 for a space that the user is in, because it claims once for each private channel).
+**`mod_mls`:** `mls_dormant_days` (60), `mls_max_devices` (20), `mls_max_key_packages` (200), `mls_allow_strangers` (true), `mls_claims_per_hour` (30 per requesting account), `mls_space_claims_per_hour` (300 for a space that the user is in, because it claims once for each private channel), `mls_cache_days` (30), `mls_cache_stranger_messages` (100), `mls_report_interval` (10 s).
 
-**`mod_account_groups`:** `account_groups_timeout` (60 s), `account_groups_offers_per_hour` (20), `account_groups_max_invitations` (100), `account_groups_startup_check` (30 s after start).
+The cache learns what has arrived from Stream Management, so keep `smacks` enabled. Messages to a client that doesn't use it stay until `mls_cache_days` have passed. Until *Contact Permissions* is implemented, the roster stands in for it: whoever is not in it counts as a stranger and gets no delivery receipts.
 
-**`mod_group_service`:** `group_service_restrict_creation` (`"local"`: only users of the parent domain; `true`: only `admins`; `false`: anyone), `group_service_max_members` (1000), `group_service_max_channels` (200), `group_service_invites_per_hour` (100), `group_service_messages_per_minute` (120), `group_service_invite_days` (14), `group_service_offer_wait` (10 s), `group_service_position_interval` (3 s), `group_service_cache_size` (1000).
+**`mod_account_groups`:** `account_groups_timeout` (60 s), `account_groups_offers_per_hour` (20), `account_groups_max_invitations` (100), `account_groups_startup_check` (30 s after start), `account_groups_stored_delay` (5 s), `account_groups_stored_interval` (60 s).
+
+**`mod_group_service`:** `group_service_restrict_creation` (`"local"`: only users of the parent domain; `true`: only `admins`; `false`: anyone), `group_service_max_members` (1000), `group_service_max_channels` (200), `group_service_invites_per_hour` (100), `group_service_messages_per_minute` (120), `group_service_invite_days` (14), `group_service_offer_wait` (10 s), `group_service_position_interval` (3 s), `group_service_log_min_hours` (24), `group_service_log_days` (30; entries of a space's log are deleted when every member's server has them, or after this), `group_service_cache_size` (1000).
 
 **`mod_calls`:** the options `calls_livekit_…` and `calls_stun_…` above, `calls_lease` (60 s; a participant that isn't heard from for this long is dropped), `calls_starts_per_hour` (30 per calling account), `calls_allow_strangers` (true; if false, only accounts in the user's roster can start calls that this server hosts).
 

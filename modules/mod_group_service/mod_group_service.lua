@@ -56,6 +56,10 @@ local messages_per_minute = module:get_option_number("group_service_messages_per
 local invite_lifetime = module:get_option_number("group_service_invite_days", 14) * 86400;
 local offer_wait = module:get_option_number("group_service_offer_wait", 10);
 local position_interval = module:get_option_number("group_service_position_interval", 3);
+-- Entries are kept until all members' servers have them, at least and at most this long
+local log_min_age = module:get_option_number("group_service_log_min_hours", 24) * 3600;
+local log_max_age = module:get_option_number("group_service_log_days", 30) * 86400;
+local xmlns_receipts = "urn:xmpp:server-receipts:0";
 local max_unreachable = 30 * 86400;
 local gone_after = 86400;
 local max_page = 100;
@@ -64,8 +68,10 @@ local max_page = 100;
 local states = module:open_store("spaces");
 local mls_store = module:open_store("space_mls"); -- by log
 local log_store = module:open_store("space_log", "archive"); -- by log
-local position_store = module:open_store("space_positions"); -- by "localpart/channel"
+local position_store = module:open_store("space_positions"); -- by log: { [jid] = { seq, missing = { { first, last } } } }
+local stored_store = module:open_store("space_stored"); -- by log: { [jid] = seq }
 local open_spaces = module:open_store("space_index"); -- "open" -> { [localpart] = true }
+local picture_store = module:open_store("space_pictures"); -- by space: { id, data }
 
 local rank = { member = 1, admin = 2, owner = 3 };
 local threshold = { member = true, admin = true };
@@ -73,13 +79,16 @@ local default_policy = {
 	["edit-info"] = "member", add = "member", ["create-channels"] = "admin", join = "invite", approval = "false";
 	encryption = "mls", ["read-positions"] = "true";
 };
-local policy_order = { "edit-info", "add", "create-channels", "join", "approval", "encryption", "read-positions" };
+local policy_order = { "type", "edit-info", "add", "create-channels", "join", "approval", "encryption", "read-positions" };
 local policy_values = {
 	["edit-info"] = threshold, add = threshold, ["create-channels"] = threshold;
 	join = { invite = true, link = true, open = true }, encryption = { mls = true, none = true };
 };
-local default_channel = { send = "member", admit = "admin", expire = "0", position = "0" };
-local channel_texts = { name = 100, topic = 1024, category = 100 };
+local default_channel = { send = "member", admit = "admin", expire = "0" };
+-- What versions up to 0.0.24 stored in readable form, until a client has sent it encrypted
+local readable_attributes = { "name", "topic", "category", "position" };
+-- Base64 of nonce, ciphertext and tag: the longest text is 16,384 bytes, a picture 32,768
+local max_details, max_picture = 21884, 43728;
 
 local function get_child(el, name)
 	for _, child in ipairs(el.tags) do
@@ -283,9 +292,104 @@ function log_methods:erase(id, message)
 	return ok;
 end
 
+function log_methods:drop_account(jid)
+	for _, store in ipairs { position_store, stored_store } do
+		local all = store:get(self.key);
+		if all and all[jid] then
+			all[jid] = nil;
+			store:set(self.key, next(all) and all or nil);
+		end
+	end
+	if self.dirty then self.dirty[jid] = nil; end
+end
+
+function log_methods:clear_positions()
+	self.dirty = nil;
+	position_store:set(self.key, nil);
+end
+
+local function position_element(jid, position)
+	local el = st.stanza("position", { xmlns = xmlns_receipts, jid = jid, seq = int(position.seq) });
+	for _, range in ipairs(position.missing or {}) do el:tag("missing", { first = int(range[1]), last = int(range[2]) }):up(); end
+	return el;
+end
+
+function log_methods:positions_element()
+	local el = st.stanza("positions", { xmlns = xmlns_receipts });
+	if self.space.data.policy["read-positions"] == "true" then
+		for jid, position in pairs(position_store:get(self.key) or {}) do
+			if position.seq and self:has(jid) then el:add_child(position_element(jid, position)); end
+		end
+	end
+	return el;
+end
+
+-- How far a member's server has got (Server Delivery Receipts, section 8)
+function log_methods:report(jid, seq, missing)
+	local all = position_store:get(self.key) or {};
+	local old = all[jid];
+	if old and old.seq and seq < old.seq or seq > self:state().seq then return; end
+	all[jid] = { seq = seq, missing = missing };
+	position_store:set(self.key, all);
+	self.dirty = self.dirty or {};
+	self.dirty[jid] = all[jid];
+	if self.position_timer then return; end
+	self.position_timer = true;
+	module:add_timer(position_interval, function ()
+		self.position_timer = nil;
+		local dirty = self.dirty;
+		self.dirty = nil;
+		local accounts = self:accounts();
+		-- With more, clients ask for them
+		if self.deleted or self.space.deleted or not dirty or not next(dirty) or #accounts > 100 then return; end
+		local positions = st.stanza("positions", { xmlns = xmlns_receipts });
+		for account, position in pairs(dirty) do
+			if self:has(account) then positions:add_child(position_element(account, position)); end
+		end
+		local message = self:message(new_id(), {}):add_child(positions):tag("no-store", { xmlns = xmlns_hints }):up();
+		self:deliver(message, accounts);
+	end);
+end
+
+-- A member's server has stored everything up to 'seq' (section 11.5)
+function log_methods:stored(jid, seq)
+	local all = stored_store:get(self.key) or {};
+	if seq <= (all[jid] or 0) or seq > self:state().seq then return; end
+	all[jid] = seq;
+	stored_store:set(self.key, all);
+	if self.prune_timer then return; end
+	self.prune_timer = true;
+	module:add_timer(position_interval, function ()
+		self.prune_timer = nil;
+		if not self.deleted and not self.space.deleted then self:prune(); end
+	end);
+end
+
+-- Deletes the entries that all who may see them have, and those that are too old
+function log_methods:prune()
+	local stored, audience = stored_store:get(self.key) or {}, self:audience();
+	local oldest, youngest = now() - log_max_age, now() - log_min_age;
+	local found = {};
+	for id, _, when, with in log_store:find(self.key, {}) or function () end do
+		if when > youngest then break; end
+		local seq, needed = tonumber(with) or 0, false;
+		if when > oldest then
+			for jid, member in pairs(audience) do
+				if member.since <= seq and (stored[jid] or 0) < seq then needed = true; break; end
+			end
+		end
+		if not needed then found[#found+1] = id; end
+	end
+	if #found == 0 then return; end
+	self.space:save(); -- the last number must not be lost with the entries
+	for _, id in ipairs(found) do log_store:delete(self.key, { key = id }); end
+end
+
 function log_methods:purge()
 	self.deleted = true;
 	self.mls:discard();
+	position_store:set(self.key, nil);
+	stored_store:set(self.key, nil);
 	mls_store:set(self.key, nil);
 	log_store:delete(self.key);
 end
@@ -294,7 +398,7 @@ end
 --
 -- The address that messages are sent to. Open channels use the log of the space,
 -- private ones have their own.
---   space, id, key (for stores), jid, log, dirty = { [jid] = position } (positions not passed on yet)
+--   space, id, key (for stores), jid, log
 
 local channel_methods = {};
 local channel_mt = { __index = channel_methods };
@@ -317,28 +421,15 @@ function channel_methods:deliver(message, accounts) return self.log:deliver(mess
 function channel_methods:append(id, attr, children) return self.log:append(id, attr, children, self.jid); end
 function channel_methods:post(id, attr, children) return self.log:post(id, attr, children, self.jid); end
 
-function channel_methods:drop_position(jid)
-	self.dirty[jid] = nil;
-	local positions = position_store:get(self.key);
-	if positions and positions[jid] then
-		positions[jid] = nil;
-		position_store:set(self.key, next(positions) and positions or nil);
-	end
-end
-
-function channel_methods:clear_positions()
-	self.dirty = {};
-	position_store:set(self.key, nil);
-end
-
 -- Spaces --------------------------------------------------------------------------------
 
--- data: { info, policy, members = { [jid] = { role, since, joined, name } },
---   invited = { [jid] = { id, inviter, time, offered, name } }, requested = { [jid] = { time, name } },
+-- data: { details (the encrypted info), info (readable, from earlier versions), policy,
+--   members = { [jid] = { role, since, joined } }, used = { [id] = true } (IDs of channels that were),
+--   invited = { [jid] = { id, inviter, time, offered } }, requested = { [jid] = { time } },
 --   banned = { [jid] = true }, link, trouble = { [jid] = { since, kind } },
 --   version, seq, expiring_since (time of the first message that expires),
 --   channels = { [id] = {
---     private, name, topic, category, position, send, expire, blocked = { [jid] = true } (also of accounts that have left),
+--     private, details, send, expire, blocked = { [jid] = true } (also of accounts that have left),
 --     and private ones only: admit, accounts = { [jid] = { since } }, banned = { [jid] = true }, version, seq, expiring_since } },
 --   outbox = { { channel, seq, time, message } } (entries that belong to this state and may not be in the logs yet),
 --   erasing = { [id] = true } (deleted open channels whose messages are still being deleted),
@@ -402,6 +493,11 @@ local function get_space(localpart)
 	local data = states:get(localpart);
 	if not data then return nil; end
 	space = init_space(localpart, data);
+	-- From versions that did not have a type, or remember the IDs of channels
+	data.used = data.used or {};
+	local count = 0;
+	for id in pairs(data.channels) do data.used[id], count = true, count + 1; end
+	data.policy.type = data.policy.type or (count == 1 and "groupchat" or "space");
 	-- A crash can have prevented entries of the last change from being stored
 	local missed = {};
 	for _, item in ipairs(data.outbox or {}) do
@@ -455,11 +551,17 @@ end
 
 -- State as XML -------------------------------------------------------------------------
 
-local function info_element(info)
-	local el = st.stanza("info", { xmlns = xmlns_groups });
-	if info.name then el:text_tag("name", info.name); end
-	if info.description then el:text_tag("description", info.description); end
-	if info.avatar then el:tag("avatar", info.avatar):up(); end
+-- Adds what describes the space to people, which the server can't read
+local function add_info(el, data)
+	if data.details then
+		el:text_tag("details", data.details, { xmlns = xmlns_groups });
+	elseif data.info and next(data.info) then -- from an earlier version
+		local info = st.stanza("info", { xmlns = xmlns_groups });
+		if data.info.name then info:text_tag("name", data.info.name); end
+		if data.info.description then info:text_tag("description", data.info.description); end
+		if data.info.avatar then info:tag("avatar", data.info.avatar):up(); end
+		el:add_child(info);
+	end
 	return el;
 end
 
@@ -480,7 +582,7 @@ local function admin_member(self, jid)
 	local data = self.data;
 	if data.banned[jid] then return member_element(jid, { status = "banned" });
 	elseif data.members[jid] then return member_element(jid, { status = "member" });
-	elseif data.requested[jid] then return member_element(jid, { status = "requested", name = data.requested[jid].name });
+	elseif data.requested[jid] then return member_element(jid, { status = "requested" });
 	elseif data.invited[jid] then return member_element(jid, { status = "invited" });
 	end
 	return member_element(jid, { status = "none" });
@@ -492,12 +594,16 @@ function space_methods:channel_element(name, id, opts)
 	local channel = self.data.channels[id];
 	local el = st.stanza(name, {
 		xmlns = xmlns_groups, id = id, private = channel.private and "true" or nil;
-		name = channel.name, topic = channel.topic, category = channel.category;
 		version = opts.version and channel.private and int(channel.version) or nil;
 		seq = opts.numbers and channel.private and int(channel.seq) or nil;
 	});
 	for key, default in pairs(default_channel) do
 		if (opts.full or channel[key] ~= default) and (key ~= "admit" or channel.private) then el.attr[key] = channel[key]; end
+	end
+	if channel.details then
+		el:text_tag("details", channel.details, { xmlns = xmlns_groups });
+	else
+		for _, key in ipairs(readable_attributes) do el.attr[key] = channel[key]; end
 	end
 	local audience = channel.private and channel.accounts or self.data.members;
 	if channel.private then
@@ -533,28 +639,15 @@ end
 
 -- Parsing ---------------------------------------------------------------------------------
 
-local function parse_info(el)
-	local changes = {};
-	for _, field in ipairs { { "name", 100 }, { "description", 2048 } } do
-		local child = get_child(el, field[1]);
-		if child then
-			local text = child:get_text() or "";
-			if (utf8_length(text) or math.huge) > field[2] then return nil, mkerr("modify", "not-acceptable", nil, nil, field[1].." is too long"); end
-			changes[field[1]] = text;
-		end
-	end
-	local avatar = get_child(el, "avatar");
-	if avatar then
-		if avatar.attr.url then
-			if #avatar.attr.url > 2048 or not avatar.attr.url:match("^https://") then
-				return nil, mkerr("modify", "not-acceptable", nil, nil, "Invalid avatar");
-			end
-			changes.avatar = { url = avatar.attr.url, type = avatar.attr.type, size = avatar.attr.size, sha256 = avatar.attr.sha256 };
-		else
-			changes.avatar = "";
-		end
-	end
-	return changes;
+-- The content of <details/> or <picture/>: what a client has encrypted. "" deletes it.
+local function parse_sealed(el, limit)
+	local text = (el:get_text() or ""):gsub("%s+", "");
+	if text == "" then return ""; end
+	if #text > limit then return nil, mkerr("modify", "not-acceptable", nil, nil, "Too large"); end
+	-- At least a nonce and a tag
+	local raw = base64.decode(text);
+	if not raw or #raw < 28 or base64.encode(raw) ~= text then return nil, mkerr("modify", "bad-request", nil, nil, "Not Base64"); end
+	return text;
 end
 
 local function parse_boolean(value) return ({ ["true"] = "true", ["1"] = "true", ["false"] = "false", ["0"] = "false" })[value]; end
@@ -569,7 +662,9 @@ local function parse_policy(el)
 	for _, name in ipairs(policy_order) do
 		local value = el.attr[name];
 		if value then
-			if name == "approval" or name == "read-positions" then
+			if name == "type" then
+				value = (value == "groupchat" or value == "space") and value or nil;
+			elseif name == "approval" or name == "read-positions" then
 				value = parse_boolean(value);
 			elseif not policy_values[name][value] then
 				value = nil;
@@ -589,17 +684,19 @@ local function parse_channel(el)
 		end
 	end
 	local changes = {};
-	for name, limit in pairs(channel_texts) do
-		local text = el.attr[name];
-		if text then
-			if (utf8_length(text) or math.huge) > limit then return nil, mkerr("modify", "not-acceptable", nil, nil, name.." is too long"); end
-			changes[name] = text;
-		end
+	for _, name in ipairs(readable_attributes) do
+		if el.attr[name] then return nil, mkerr("modify", "bad-request", nil, nil, "Names have to be encrypted, in <details/>"); end
+	end
+	local details = get_child(el, "details");
+	if details then
+		local text, err = parse_sealed(details, max_details);
+		if not text then return nil, err; end
+		changes.details = text;
 	end
 	for name in pairs(default_channel) do
 		local value = el.attr[name];
 		if value then
-			if name == "expire" or name == "position" then
+			if name == "expire" then
 				value = parse_number(value);
 			elseif not threshold[value] then
 				value = nil;
@@ -613,11 +710,6 @@ local function parse_channel(el)
 		if not changes.private then return nil, mkerr("modify", "bad-request", nil, nil, "Invalid value of private"); end
 	end
 	return changes;
-end
-
-local function parse_name(name)
-	if not name or name == "" then return nil; end
-	return (utf8_length(name) or 101) <= 100 and name or nil;
 end
 
 local function account_jid(jid)
@@ -814,18 +906,16 @@ function space_methods:record(actor, c)
 		for jid in pairs(log and accounts or {}) do
 			if not log:has(jid) then
 				log.mls:forget(jid);
-				self:channel(id):drop_position(jid);
+				log:drop_account(jid);
 			end
 		end
 	end
 	for jid in pairs(c.left) do
 		if self.log.mls:forget(jid) then release[#release+1] = jid; end
-		for id, channel in pairs(data.channels) do
-			if not channel.private then self:channel(id):drop_position(jid); end
-		end
+		self.log:drop_account(jid);
 	end
 	if c.clear_positions then
-		for id in pairs(data.channels) do self:channel(id):clear_positions(); end
+		self:each_log(function (log) log:clear_positions(); end);
 	end
 	for _, log in ipairs(touched) do
 		if next(log.mls.data) then log.mls:save(); end
@@ -834,8 +924,6 @@ function space_methods:record(actor, c)
 		for id in pairs(ids) do
 			local log = self.private_logs[id];
 			if ids == c.gone then (log or new_log(self, id)):purge(); end
-			if self.handles[id] then self.handles[id].dirty = {}; end
-			position_store:set(self.localpart.."/"..id, nil);
 			self.private_logs[id], self.handles[id] = nil, nil;
 		end
 	end
@@ -952,7 +1040,7 @@ function space_methods:destroy(actor)
 	loaded:set(self.localpart, nil);
 	states:set(self.localpart, nil);
 	self:each_log(function (log) log:purge(); end);
-	for id in pairs(data.channels) do position_store:set(self.localpart.."/"..id, nil); end
+	picture_store:set(self.localpart, nil);
 	for jid in pairs(concerned) do
 		request(self.jid, jid, st.stanza("removed", { xmlns = xmlns_groups, reason = "deleted", actor = actor })):next(nil, function () end);
 	end
@@ -981,10 +1069,10 @@ function space_methods:add_member(jid, options)
 		for key, item in pairs(data.unconfirmed) do
 			if item.jid == jid then data.unconfirmed[key] = nil; end
 		end
-		data.members[jid] = { role = "member", since = 0, joined = now(), name = options.name };
+		data.members[jid] = { role = "member", since = 0, joined = now() };
 		c.added[jid] = true;
 		c.log = block_elements(self, jid);
-		table.insert(c.log, 1, simple("add", { jid = jid, role = "member", name = options.name }));
+		table.insert(c.log, 1, simple("add", { jid = jid, role = "member" }));
 		local send = self:record(options.actor, c);
 		if options.recorded then options.recorded(); end
 		send();
@@ -1008,14 +1096,13 @@ end
 -- Offers membership. Resolves to "accepted", "pending" or "failed".
 function space_methods:offer(jid)
 	local invite = self.data.invited[jid];
-	return request(self.jid, jid, st.stanza("offer", { xmlns = xmlns_groups, inviter = invite.inviter, expires = datetime.datetime(math.floor(invite.time + invite_lifetime)) })
-		:add_child(info_element(self.data.info))):next(function (reply)
+	return request(self.jid, jid, add_info(st.stanza("offer", { xmlns = xmlns_groups, type = self.data.policy.type, inviter = invite.inviter,
+		expires = datetime.datetime(math.floor(invite.time + invite_lifetime)) }), self.data)):next(function (reply)
 			local offered = reply:get_child("offered", xmlns_groups);
 			if not offered then return "failed"; end
 			local current = self.data.invited[jid];
 			if current and current.id == invite.id then
 				current.offered = true;
-				current.name = parse_name(offered.attr.name);
 				self:save();
 			end
 			return offered.attr.status == "accepted" and "accepted" or "pending";
@@ -1041,7 +1128,7 @@ function space_methods:settle_offer(jid, status)
 		self:tell_admins(nil, { admin_member(self, jid) });
 	elseif status == "accepted" then
 		self:add_member(jid, {
-			actor = invite.inviter, name = invite.name;
+			actor = invite.inviter;
 			valid = function () return self:is_invited(jid, invite); end;
 		}):next(nil, function (e) module:log("warn", "Could not add %s to %s: %s", jid, self.jid, reason(e)); end);
 	end
@@ -1081,28 +1168,6 @@ end
 local function not_found() return mkerr("cancel", "item-not-found"); end
 local function forbidden(text) return mkerr("auth", "forbidden", nil, nil, text); end
 
-local function apply_info(info, changes)
-	local changed = {};
-	local any = false;
-	for name, value in pairs(changes) do
-		local new = value ~= "" and value or nil;
-		local same = new == info[name];
-		if type(new) == "table" and type(info[name]) == "table" then
-			same = new.url == info[name].url and new.sha256 == info[name].sha256 and new.type == info[name].type and new.size == info[name].size;
-		end
-		if not same then
-			info[name], changed[name], any = new, value, true;
-		end
-	end
-	if not any then return nil; end
-	local el = st.stanza("info", { xmlns = xmlns_groups });
-	for _, name in ipairs { "name", "description" } do
-		if changed[name] then el:text_tag(name, changed[name]); end
-	end
-	if changed.avatar then el:tag("avatar", changed.avatar ~= "" and changed.avatar or nil):up(); end
-	return el;
-end
-
 local function may_create(jid)
 	local _, domain = jid_split(jid);
 	if restrict_creation == false then return true; end
@@ -1117,16 +1182,23 @@ local function make_channel(space, changes, accounts, c)
 	local count = 0;
 	for _ in pairs(data.channels) do count = count + 1; end
 	if count >= max_channels then return nil, mkerr("wait", "resource-constraint", nil, nil, "The space has too many channels"); end
-	local id;
-	repeat
+	local id = c.wanted_id;
+	c.wanted_id = nil;
+	if id then
+		if #id < 8 or #id > 32 or not id:match("^[a-z0-9]+$") then return nil, mkerr("modify", "bad-request", nil, nil, "Invalid channel ID"); end
+		if data.channels[id] or data.erasing[id] or (data.used or {})[id] then
+			return nil, mkerr("cancel", "conflict", nil, nil, "This channel ID is taken");
+		end
+	else repeat
 		-- 62 bits, so that an ID is never used again
 		id = random_bytes(24):gsub("[\252-\255]", ""):sub(1, 12):gsub(".", function (char)
 			local n = char:byte() % 36;
 			return string.char(n < 10 and 48 + n or 87 + n);
 		end);
-	until #id == 12 and not data.channels[id] and not data.erasing[id];
-	local channel = { blocked = {} };
-	for name in pairs(channel_texts) do channel[name] = changes[name] ~= "" and changes[name] or nil; end
+	until #id == 12 and not data.channels[id] and not data.erasing[id]; end
+	data.used = data.used or {};
+	data.used[id] = true;
+	local channel = { blocked = {}, details = changes.details ~= "" and changes.details or nil };
 	for name, default in pairs(default_channel) do channel[name] = changes[name] or default; end
 	if changes.private == "true" then
 		channel.private, channel.version, channel.seq = true, 0, 0;
@@ -1163,9 +1235,10 @@ local function handle_create(origin, stanza, el)
 	local creator = stanza.attr.from;
 	if jid_resource(creator) or not creator:find("@", 1, true) then return send_error(origin, stanza, forbidden("Sent by a client")); end
 	if not may_create(creator) then return send_error(origin, stanza, mkerr("cancel", "not-allowed")); end
-	local info_el, policy_el = get_child(el, "info"), get_child(el, "policy");
-	local info, err, policy = {}, nil, {};
-	if info_el then info, err = parse_info(info_el); end
+	local details_el, policy_el = get_child(el, "details"), get_child(el, "policy");
+	local details, err, policy = nil, nil, {};
+	if get_child(el, "info") then return send_error(origin, stanza, mkerr("modify", "bad-request", nil, nil, "Info has to be encrypted, in <details/>")); end
+	if details_el then details, err = parse_sealed(details_el, max_details); end
 	if err then return send_error(origin, stanza, err); end
 	if policy_el then policy, err = parse_policy(policy_el); end
 	if err then return send_error(origin, stanza, err); end
@@ -1174,13 +1247,16 @@ local function handle_create(origin, stanza, el)
 		local changes;
 		changes, err = parse_channel(child);
 		if err then return send_error(origin, stanza, err); end
-		if child.attr.id or get_child(child, "account") or changes.private ~= "true" and changes.admit then
+		changes.id = child.attr.id;
+		if get_child(child, "account") or changes.private ~= "true" and changes.admit then
 			return send_error(origin, stanza, mkerr("modify", "bad-request", nil, nil, "Invalid channel"));
 		end
 		channels[#channels+1] = changes;
 		any_open = any_open or changes.private ~= "true";
 	end
+	policy.type = policy.type or #channels == 0 and "groupchat" or "space";
 	if #channels == 0 then channels, any_open = { {} }, true; end
+	if policy.type == "groupchat" and #channels > 1 then return send_error(origin, stanza, mkerr("modify", "bad-request", nil, nil, "A group chat has one channel")); end
 	if not any_open then return send_error(origin, stanza, mkerr("modify", "bad-request", nil, nil, "One channel has to be open")); end
 	for child in el:childtags("member") do
 		local jid = account_jid(child.attr.jid);
@@ -1192,23 +1268,24 @@ local function handle_create(origin, stanza, el)
 	end
 	if #invite >= max_members or #invite > invites_per_hour then return send_error(origin, stanza, mkerr("wait", "resource-constraint")); end
 
-	local name = parse_name(el.attr.name);
 	local data = {
-		info = {}, policy = {}, channels = {}, seq = 0, version = 0, created = now();
-		members = { [creator] = { role = "owner", since = 0, joined = now(), name = name } };
+		details = details ~= "" and details or nil, info = {}, policy = {}, channels = {}, seq = 0, version = 0, created = now();
+		members = { [creator] = { role = "owner", since = 0, joined = now() } };
 		invited = {}, requested = {}, banned = {}, trouble = {}, erasing = {}, unconfirmed = {};
 	};
 	local c = new_effects();
 	c.added[creator] = true;
-	c.log[1] = simple("add", { jid = creator, role = "owner", name = name });
-	c.log[2] = apply_info(data.info, info);
+	c.log[1] = simple("add", { jid = creator, role = "owner" });
+	if data.details then c.log[2] = st.stanza("details", { xmlns = xmlns_groups }):text(data.details); end
 	for k, v in pairs(default_policy) do data.policy[k] = policy[k] or v; end
+	data.policy.type = policy.type;
 	c.log[#c.log+1] = policy_element(data.policy);
 	if data.policy.join == "link" then data.link = token(); end
 	for _, jid in ipairs(invite) do data.invited[jid] = { id = new_id(), inviter = creator, time = now() }; end
 
 	local space = init_space((random_bytes(16):gsub(".", function (char) return ("%02x"):format(char:byte()); end)), data);
 	for _, changes in ipairs(channels) do
+		c.wanted_id = changes.id;
 		local ok, channel_err = make_channel(space, changes, { creator }, c);
 		if not ok then return send_error(origin, stanza, channel_err); end
 	end
@@ -1240,7 +1317,7 @@ handlers["set:accept"] = function (space, origin, stanza, el, from)
 	local invite = data.invited[from];
 	if not invite or invite.time < now() - invite_lifetime then return send_error(origin, stanza, not_found()); end
 	space:add_member(from, {
-		actor = invite.inviter, name = parse_name(el.attr.name) or invite.name;
+		actor = invite.inviter;
 		valid = function () return space:is_invited(from, invite); end;
 		recorded = function () reply_with(origin, stanza); end;
 	}):next(nil, function (e) send_error(origin, stanza, e); end);
@@ -1260,20 +1337,19 @@ handlers["set:join"] = function (space, origin, stanza, el, from)
 		return function () reply_with(origin, stanza, st.stanza("joined", { xmlns = xmlns_groups, status = status })); end
 	end
 	if data.members[from] then return joined("member")(); end
-	local name = parse_name(el.attr.name);
 	if data.policy.approval == "true" and not data.invited[from] then
 		local count = 0;
 		for _ in pairs(data.requested) do count = count + 1; end
 		if not data.requested[from] and count >= 1000 then return send_error(origin, stanza, mkerr("wait", "resource-constraint")); end
 		local is_new = not data.requested[from];
-		data.requested[from] = { time = now(), name = name };
+		data.requested[from] = { time = now() };
 		space:save();
 		joined("requested")();
 		if is_new then space:tell_admins(from, { admin_member(space, from) }); end
 		return;
 	end
 	space:add_member(from, {
-		actor = from, name = name;
+		actor = from;
 		valid = function () return may_join(space, from, el.attr.token); end;
 		recorded = joined("member");
 	}):next(nil, function (e) send_error(origin, stanza, e); end);
@@ -1300,9 +1376,9 @@ handlers["get:preview"] = function (space, origin, stanza, el, from)
 	for _, channel in pairs(space.data.channels) do
 		if not channel.private then open = open + 1; end
 	end
-	reply_with(origin, stanza, st.stanza("preview", {
-		xmlns = xmlns_groups, members = int(space:count()), channels = int(open), approval = space.data.policy.approval;
-	}):add_child(info_element(space.data.info)));
+	reply_with(origin, stanza, add_info(st.stanza("preview", {
+		xmlns = xmlns_groups, type = space.data.policy.type, members = int(space:count()), channels = int(open), approval = space.data.policy.approval;
+	}), space.data));
 end
 
 -- A private channel as this account may see it
@@ -1343,7 +1419,7 @@ handlers["get:state"] = function (space, origin, stanza, el, from)
 		state.attr.since = int(since);
 		for _, change in ipairs(changes) do state:add_child(change); end
 	elseif not after then
-		state:add_child(info_element(data.info)):add_child(policy_element(data.policy));
+		add_info(state, data):add_child(policy_element(data.policy));
 	end
 	if not after then
 		if data.link and space:may(from, "admin") then state:tag("link", { token = data.link }):up(); end
@@ -1363,7 +1439,7 @@ handlers["get:state"] = function (space, origin, stanza, el, from)
 			if not after or jid > after then
 				if set and set.max and count >= set.max then more = true; break; end
 				local member = data.members[jid];
-				state:tag("member", { jid = jid, role = member.role, since = int(member.since), name = member.name }):up();
+				state:tag("member", { jid = jid, role = member.role, since = int(member.since) }):up();
 				first, last, count = first or jid, jid, count + 1;
 			end
 		end
@@ -1383,15 +1459,14 @@ channel_handlers["get:state"] = function (channel, origin, stanza, _, from)
 	reply_with(origin, stanza, st.stanza("state", { xmlns = xmlns_groups }):add_child(private_element(channel.space, channel.id, from)));
 end
 
+handlers["get:positions"] = function (space, origin, stanza)
+	reply_with(origin, stanza, space.log:positions_element());
+end
+
 channel_handlers["get:positions"] = function (channel, origin, stanza, _, from)
+	if not channel:data().private then return send_error(origin, stanza, mkerr("modify", "bad-request", nil, nil, "Send this to the space")); end
 	if not channel:has(from) then return send_error(origin, stanza, not_found()); end
-	local el = st.stanza("positions", { xmlns = xmlns_groups });
-	if channel.space.data.policy["read-positions"] == "true" then
-		for jid, p in pairs(position_store:get(channel.key) or {}) do
-			el:tag("position", { jid = jid, delivered = p.delivered and int(p.delivered), displayed = p.displayed and int(p.displayed) }):up();
-		end
-	end
-	reply_with(origin, stanza, el);
+	reply_with(origin, stanza, channel.log:positions_element());
 end
 
 -- Changing the state (section 10) ---------------------------------------------------------
@@ -1399,11 +1474,28 @@ end
 local change_types = {};
 -- Each applies one change to the state and collects the effects in 'c', or returns an error
 
-function change_types.info(space, el, from, c)
+function change_types.details(space, el, from, c)
 	if not space:may(from, "edit-info") then return forbidden(); end
-	local changes, err = parse_info(el);
-	if not changes then return err; end
-	c.log[#c.log+1] = apply_info(space.data.info, changes);
+	local text, err = parse_sealed(el, max_details);
+	if not text then return err; end
+	local data = space.data;
+	local new = text ~= "" and text or nil;
+	if data.details == new and not next(data.info) then return; end
+	data.details, data.info = new, {}; -- nothing readable remains
+	c.log[#c.log+1] = st.stanza("details", { xmlns = xmlns_groups }):text(text);
+end
+
+function change_types.picture(space, el, from, c)
+	if not space:may(from, "edit-info") then return forbidden(); end
+	local id = el.attr.id;
+	if not id then
+		c.picture = false;
+		return;
+	end
+	local text, err = parse_sealed(el, max_picture);
+	if not text then return err; end
+	if #id ~= 32 or not id:match("^%x+$") or text == "" then return mkerr("modify", "bad-request", nil, nil, "Invalid picture"); end
+	c.picture = { id = id, data = text };
 end
 
 function change_types.policy(space, el, from, c)
@@ -1510,16 +1602,6 @@ function change_types.role(space, el, from, c)
 	if member.role ~= role then set_role(space, jid, role, c); end
 end
 
-function change_types.name(space, el, from, c)
-	local text = el:get_text() or "";
-	local name = parse_name(text);
-	if text ~= "" and not name then return mkerr("modify", "not-acceptable", nil, nil, "The name is too long"); end
-	local member = space.data.members[from];
-	if member.name == name then return; end
-	member.name = name;
-	c.log[#c.log+1] = st.stanza("name", { xmlns = xmlns_groups }):text(text);
-end
-
 change_types["new-link"] = function (space, _, from, c)
 	if not space:may(from, "admin") then return forbidden(); end
 	space.data.link, c.new_link = token(), true;
@@ -1534,7 +1616,7 @@ change_types["new-channel"] = function (space, el, from, c)
 	local changes, err = parse_channel(el);
 	if not changes then return err; end
 	local private = changes.private == "true";
-	if el.attr.id or not private and changes.admit then return mkerr("modify", "bad-request"); end
+	if not private and changes.admit then return mkerr("modify", "bad-request"); end
 	local accounts, seen = { from }, { [from] = true };
 	for account in el:childtags("account") do
 		if not private then return mkerr("modify", "bad-request", nil, nil, "An open channel is for everybody"); end
@@ -1543,6 +1625,7 @@ change_types["new-channel"] = function (space, el, from, c)
 		if not space.data.members[jid] then return not_found(); end
 		if not seen[jid] then accounts[#accounts+1], seen[jid] = jid, true; end
 	end
+	c.wanted_id = el.attr.id;
 	local _, create_err = make_channel(space, changes, accounts, c);
 	return create_err;
 end
@@ -1570,11 +1653,18 @@ function change_types.channel(space, el, from, c)
 	changes.private = nil;
 	local attr = { id = id };
 	local changed = false;
+	local details = changes.details;
+	changes.details = nil;
 	for name, value in pairs(changes) do
-		local new = value ~= "" and value or nil;
-		if channel[name] ~= new then channel[name], attr[name], changed = new, value, true; end
+		if channel[name] ~= value then channel[name], attr[name], changed = value, value, true; end
 	end
-	if changed then table.insert(channel.private and entries_of(c, id) or c.log, simple("channel", attr)); end
+	local element = simple("channel", attr);
+	if details and (channel.details ~= (details ~= "" and details or nil) or channel.name or channel.topic or channel.category or channel.position) then
+		channel.details, changed = details ~= "" and details or nil, true;
+		for _, key in ipairs(readable_attributes) do channel[key] = nil; end
+		element:text_tag("details", details, { xmlns = xmlns_groups });
+	end
+	if changed then table.insert(channel.private and entries_of(c, id) or c.log, element); end
 end
 
 change_types["delete-channel"] = function (space, el, from, c)
@@ -1682,6 +1772,12 @@ local function apply_changes(space, el, from, rehearsal)
 			local e = apply(space, child, from, c);
 			if e then return e; end
 		end
+		-- What counts is the result of the whole request
+		if space.data.policy.type == "groupchat" then
+			local count = 0;
+			for _ in pairs(space.data.channels) do count = count + 1; end
+			if count > 1 then return mkerr("cancel", "not-allowed", nil, nil, "A group chat has one channel"); end
+		end
 	end);
 	if not ok or err or rehearsal then space.data = before; end
 	if not ok or err then return nil, err; end
@@ -1691,6 +1787,10 @@ end
 local function carry_out_changes(space, origin, stanza, el, from)
 	local c, err = apply_changes(space, el, from);
 	if not c then return send_error(origin, stanza, err); end
+	if c.picture ~= nil then
+		local ok, store_err = picture_store:set(space.localpart, c.picture or nil);
+		if not ok then error("Could not store the picture of "..space.jid..": "..tostring(store_err)); end
+	end
 	local send = space:record(from, c);
 	space:update_index();
 	local version = space.data.version;
@@ -1835,13 +1935,14 @@ local function handle_moderation(channel, origin, stanza, el, from)
 	if not channel.space:may(from, "admin") then return send_error(origin, stanza, forbidden()); end
 	local id, log = el.attr.id, channel.log;
 	if not id or not el:get_child("retract", xmlns_retract) then return send_error(origin, stanza, mkerr("modify", "bad-request")); end
+	-- A message that we don't know any more is deleted by those who have it
 	local message = log_store:get(log.key, id);
-	if not message or message.attr.from ~= channel.jid or not has_content(message) then return send_error(origin, stanza, not_found()); end
-	if not log:erase(id, message) then return send_error(origin, stanza, mkerr("wait", "internal-server-error")); end
+	if message then
+		if message.attr.from ~= channel.jid or not has_content(message) then return send_error(origin, stanza, not_found()); end
+		if not log:erase(id, message) then return send_error(origin, stanza, mkerr("wait", "internal-server-error")); end
+	end
 	local retract = st.stanza("retract", { xmlns = xmlns_retract, id = id })
 		:tag("moderated", { xmlns = xmlns_moderate, by = from }):up();
-	local text = el:get_child_text("reason");
-	if text then retract:text_tag("reason", text); end
 	reply_with(origin, stanza);
 	channel:post(nil, { actor = from }, { retract });
 	return true;
@@ -1852,7 +1953,7 @@ end
 local function reply_disco(space, origin, stanza, name)
 	local query = st.stanza("query", { xmlns = xmlns_disco_info })
 		:tag("identity", { category = "conference", type = "group", name = name }):up();
-	for _, var in ipairs { xmlns_disco_info, xmlns_groups, xmlns_mls, xmlns_mam, xmlns_sid, xmlns_moderate } do
+	for _, var in ipairs { xmlns_disco_info, xmlns_groups, xmlns_groups.."#encrypted-info", xmlns_receipts, xmlns_mls, xmlns_mam, xmlns_sid, xmlns_moderate } do
 		query:tag("feature", { var = var }):up();
 	end
 	module:fire_event("space-disco-info", { space = space, reply = query });
@@ -1895,11 +1996,17 @@ module:hook("iq/bare", ds.guard(function (event)
 	elseif xmlns == xmlns_groups and name == "get:preview" then
 		handlers[name](space, origin, stanza, el, from);
 		return true;
+	elseif xmlns == xmlns_groups and name == "get:picture" then
+		-- Whoever knows the ID can fetch it: it is encrypted
+		local picture = picture_store:get(space.localpart);
+		if not picture or picture.id ~= el.attr.id then return send_error(origin, stanza, not_found()); end
+		reply_with(origin, stanza, st.stanza("picture", { xmlns = xmlns_groups, id = picture.id }):text(picture.data));
+		return true;
 	end
 	if not data.members[from] then return send_error(origin, stanza, not_found()); end
 	clear_trouble(space, from);
 
-	if xmlns == xmlns_groups and handlers[name] then
+	if (xmlns == xmlns_groups and name ~= "get:positions" or xmlns == xmlns_receipts) and handlers[name] then
 		handlers[name](space, origin, stanza, el, from);
 		return true;
 	elseif xmlns == xmlns_mls and name == "set:devices-changed" then
@@ -1930,7 +2037,7 @@ module:hook("iq/full", ds.guard(function (event)
 
 	if name == "get:query" and xmlns == xmlns_disco_info then
 		return reply_disco(space, origin, stanza, channel:data().name);
-	elseif xmlns == xmlns_groups then
+	elseif xmlns == xmlns_groups and name ~= "get:positions" or xmlns == xmlns_receipts then
 		if not channel_handlers[name] then return send_error(origin, stanza, wrong_address("Send this to the space")); end
 		channel_handlers[name](channel, origin, stanza, el, from);
 		return true;
@@ -1971,37 +2078,6 @@ end
 module:hook("presence/full", refuse_presence);
 module:hook("presence/bare", refuse_presence);
 
--- Read positions (section 13) ------------------------------------------------------------------------------
-
-function channel_methods:position(jid, el)
-	if self.space.data.policy["read-positions"] ~= "true" then return; end
-	local all = position_store:get(self.key) or {};
-	local p = all[jid] or {};
-	local changed;
-	for _, name in ipairs { "delivered", "displayed" } do
-		local value = tonumber(el.attr[name]);
-		if value and value % 1 == 0 and value > (p[name] or 0) and value <= self.log:state().seq then p[name], changed = value, true; end
-	end
-	if not changed then return; end
-	all[jid] = p;
-	position_store:set(self.key, all);
-	self.dirty[jid] = p;
-	if self.position_timer then return; end
-	self.position_timer = true;
-	module:add_timer(position_interval, function ()
-		self.position_timer = nil;
-		if not self:exists() or not next(self.dirty) then return; end
-		local positions = st.stanza("positions", { xmlns = xmlns_groups });
-		for account, pos in pairs(self.dirty) do
-			positions:tag("position", {
-				jid = account, delivered = pos.delivered and int(pos.delivered), displayed = pos.displayed and int(pos.displayed);
-			}):up();
-		end
-		self.dirty = {};
-		self:deliver(self:message(new_id(), {}):add_child(positions):tag("no-store", { xmlns = xmlns_hints }):up());
-	end);
-end
-
 -- Messages (section 11.2) -------------------------------------------------------------------------------------
 
 -- Errors that come back from the members' servers
@@ -2023,6 +2099,36 @@ local function handle_bounce(stanza)
 	end
 end
 
+-- Numbers that members' servers report: how far they have stored a log, and how far it has
+-- reached a device. 'log' is nil if there is none for this sender.
+local function handle_numbers(origin, stanza, log)
+	local stored = stanza:get_child("stored", xmlns_groups);
+	local delivered = stanza:get_child("delivered", xmlns_receipts);
+	if not stored and not delivered then return false; end
+	local from = stanza.attr.from;
+	if jid_resource(from) or not log or not log:has(from) then
+		if delivered then send_error(origin, stanza, forbidden()); end
+		return true;
+	end
+	local seq = tonumber((stored or delivered).attr.seq);
+	if not seq or seq % 1 ~= 0 or seq < 1 then return true; end
+	if stored then
+		log:stored(from, seq);
+	elseif log.space.data.policy["read-positions"] ~= "true" then
+		send_error(origin, stanza, mkerr("cancel", "not-allowed"));
+	else
+		local missing = {};
+		for range in delivered:childtags("missing") do
+			local first, last = tonumber(range.attr.first), tonumber(range.attr.last);
+			if first and last and first % 1 == 0 and last % 1 == 0 and first >= 1 and first <= last and last <= seq and #missing < 10 then
+				missing[#missing+1] = { first, last };
+			end
+		end
+		log:report(from, seq, #missing > 0 and missing or nil);
+	end
+	return true;
+end
+
 module:hook("message/bare", function (event)
 	local origin, stanza = event.origin, event.stanza;
 	if stanza.attr.type == "error" then
@@ -2030,6 +2136,7 @@ module:hook("message/bare", function (event)
 		return true;
 	end
 	local space = get_space((jid_split(stanza.attr.to)));
+	if handle_numbers(origin, stanza, space and space.log) then return true; end
 	if not space or not space.data.members[jid_bare(stanza.attr.from)] then return send_error(origin, stanza, not_found()); end
 	return send_error(origin, stanza, wrong_address("Send messages to a channel"));
 end, 1);
@@ -2046,6 +2153,8 @@ module:hook("message/full", ds.guard(function (event)
 	local localpart, _, channel_id = jid_split(stanza.attr.to);
 	local space = get_space(localpart);
 	local channel = space and space:channel(channel_id);
+	-- The log of a private channel has its address
+	if handle_numbers(origin, stanza, channel and channel:data().private and channel.log or nil) then return true; end
 	-- The same whether the space or channel does not exist or is just not for this account
 	if not channel or not channel:has(from) then return send_error(origin, stanza, not_found()); end
 	clear_trouble(space, from);
@@ -2058,25 +2167,21 @@ module:hook("message/full", ds.guard(function (event)
 	end
 	if not limit:poll(1) then return send_error(origin, stanza, mkerr("wait", "resource-constraint")); end
 
-	local position = stanza:get_child("position", xmlns_groups);
-	if position then
-		channel:position(from, position);
-		return true;
-	end
-
 	for _, child in ipairs(stanza.tags) do
 		if child.attr.xmlns == xmlns_mls and not_in_messages[child.name] then
 			return send_error(origin, stanza, mkerr("modify", "bad-request", nil, nil, "Has to be sent as an iq"));
 		end
 	end
-	if not channel:may_send(from) then return send_error(origin, stanza, forbidden("You can't send messages in this channel")); end
+	-- Reports about what has been read, for single accounts (section 13.2). Also from those who are blocked.
+	local only_for = stanza:get_child("only-for", xmlns_groups);
+	if not only_for and not channel:may_send(from) then return send_error(origin, stanza, forbidden("You can't send messages in this channel")); end
 	local id = stanza.attr.id;
 	if not id or id == "" or #id > 200 then return send_error(origin, stanza, mkerr("modify", "bad-request", nil, nil, "Missing id")); end
 
 	local log = channel.log;
 	local ephemeral = stanza:get_child("no-store", xmlns_hints) ~= nil;
 	local known = log:recall(channel.jid, from, id);
-	if known and not ephemeral then
+	if known and not ephemeral and not only_for then
 		local key, message = log:find_entry(known.seq);
 		if key then log:deliver(log:with_id(message, key), { from }); end
 		return true;
@@ -2084,7 +2189,7 @@ module:hook("message/full", ds.guard(function (event)
 
 	if space:encrypted() then
 		if not stanza:get_child("encrypted", xmlns_mls) or stanza:get_child("body")
-		or stanza:get_child("subject") or stanza:get_child("thread") then
+		or stanza:get_child("subject") or stanza:get_child("thread") or stanza:get_child("read", xmlns_groups) then
 			return send_error(origin, stanza, mkerr("modify", "bad-request", nil, nil, "This space is encrypted"));
 		end
 		local e = log.mls:refuse_message(stanza);
@@ -2095,14 +2200,30 @@ module:hook("message/full", ds.guard(function (event)
 	for _, child in ipairs(stanza.tags) do
 		local forged = child.name == "entry" and child.attr.xmlns == xmlns_groups
 			or child.name == "stanza-id" and child.attr.xmlns == xmlns_sid and child.attr.by == log.jid
-			or child.name == "retract" and child.attr.xmlns == xmlns_retract and child:get_child("moderated", xmlns_moderate);
+			or child.name == "retract" and child.attr.xmlns == xmlns_retract and child:get_child("moderated", xmlns_moderate)
+			or child.name == "only-for" and child.attr.xmlns == xmlns_groups;
 		if not forged then
 			child = st.clone(child);
 			children[#children+1] = child;
 		end
 	end
-	if ephemeral then
-		local message = channel:message(id, { actor = from, stamp = datetime.datetime() });
+	if only_for then
+		local named, seen = {}, {};
+		for account in only_for:childtags("account") do
+			local jid = account.attr.jid;
+			if jid and not seen[jid] then
+				seen[jid] = true;
+				if channel:has(jid) then named[#named+1] = jid; end
+			end
+		end
+		if not next(seen) or #tostring(stanza) > 4096 then return send_error(origin, stanza, mkerr("modify", "bad-request")); end
+		if space.data.policy["read-positions"] ~= "true" or #log:accounts() > 50 then return send_error(origin, stanza, mkerr("cancel", "not-allowed")); end
+		local message = channel:message(id, { actor = from, stamp = datetime.datetime(), after = int(log:state().seq) });
+		for _, child in ipairs(children) do message:add_child(child); end
+		-- Without the names, so that nobody learns who else was named
+		channel:deliver(message:tag("only-for", { xmlns = xmlns_groups }):up(), named);
+	elseif ephemeral then
+		local message = channel:message(id, { actor = from, stamp = datetime.datetime(), after = int(log:state().seq) });
 		for _, child in ipairs(children) do message:add_child(child); end
 		channel:deliver(message);
 	else
@@ -2184,6 +2305,7 @@ module:hourly("Maintain spaces", function ()
 				if known.time < now() - 86400 then log.recent[key] = nil; end
 			end
 			delete_expired(log);
+			log:prune();
 		end);
 	end);
 end);
