@@ -35,6 +35,24 @@ async def says(sender, topic, text, to, *readers, **more):
     return r
 
 
+async def confirm(client, holds=""):
+    """Says that everything that was fetched is stored"""
+    await client.iq("get", f"<mailbox xmlns='{N}' after='{client.cursor}' max='0'>{holds}</mailbox>")
+
+
+async def stored(asking, topic, of):
+    """The position of a member as the topic has it"""
+    reply = (await asking.iq("get", f"<positions xmlns='{N}'/>", topic))[0]
+    return next((p for p in reply if p.get("jid") == of.bare), None)
+
+
+async def positions_of(client, of, test):
+    """Waits until the client is told a position for which test(position) holds"""
+    def found(m):
+        return next((p for p in m.findall(f"{T}positions/{T}position") if p.get("jid") == of.bare and test(p)), None)
+    return found(await client.wait(lambda m: found(m) is not None, "position"))
+
+
 async def become_unknown(topic, *clients):
     """Runs the daily tasks until the topic is deleted"""
     await asyncio.sleep(2.2)
@@ -407,9 +425,9 @@ async def test_receipts(who, _):
     await bob.iq("set", one, topic)
     # Everybody gets it, also the one who has reported
     for x in (alice, laptop, bob):
-        p = (await x.wait(lambda m: m.find(T + "positions") is not None, "receipt")).find(f"{T}positions/{T}position")
-        assert p.get("jid") == bob.bare and p.get("group-id") == r.gid and (p.get("version"), p.get("epoch"), p.text) == sent(one)
-        assert p.get("delivered") is None and p.get("read") is None
+        p = await positions_of(x, bob, lambda p: p.get("version") == "1")
+        assert p.get("group-id") == r.gid and (p.get("version"), p.get("epoch"), p.text) == sent(one)
+        assert p.get("read") is None
     # The next version has to be one higher. Otherwise the stored one comes back.
     for version in (1, 3):
         e = await bob.fails("conflict", "set", position(version, r), topic, "position")
@@ -419,6 +437,68 @@ async def test_receipts(who, _):
     assert (await alice.iq("get", f"<positions xmlns='{N}'/>", topic))[0][0].text == sent(two)[2]
     for bad in (f"<position xmlns='{N}' read='{r.id}'/>", position(3, r).replace("</position>", "AAAA</position>")):
         await bob.fails("bad-request", "set", bad, topic)
+
+
+async def test_delivery(who, _):
+    """The own server reports what a device has confirmed"""
+    alice, bob, carol = await people(who, "a.test", "b.test", "a.test")
+    topic, first = await alice.start("Hello", bob)
+    await asyncio.sleep(1.5)  # times are whole seconds
+    late = await who("bob", "b.test", "late").setup(False)
+    await late.fetch()
+    await confirm(late)
+    # A device that was added later doesn't count
+    await asyncio.sleep(0.5)
+    assert await stored(alice, topic, bob) is None
+    await bob.reads("Hello")
+    await confirm(bob)
+    p = await positions_of(alice, bob, lambda p: p.get("delivered"))
+    assert p.get("delivered") == first.id and p.get("version") is None and p.get("undelivered") is None
+    # A receipt of the client leaves it, and the next letter moves it on
+    await bob.iq("set", position(1, first), topic)
+    assert (await stored(alice, topic, bob)).get("delivered") == first.id
+    second = await says(alice, topic, "Again", (alice, bob), bob)
+    await confirm(bob)
+    await positions_of(alice, bob, lambda p: p.get("delivered") == second.id)
+    # Not for one's own letters
+    await alice.fetch()
+    await confirm(alice)
+    await asyncio.sleep(0.5)
+    assert await stored(bob, topic, alice) is None
+    # No client can say it
+    await bob.fails("forbidden", "set", f"<delivered xmlns='{N}' entry='{second.id}'/>", topic)
+    # Nothing is reported for a topic that is held back, until it is released
+    other, start = await carol.start("Buy this", bob)
+    await bob.reads("Buy this")
+    await confirm(bob, f"<hold topic='{other}'/>")
+    await asyncio.sleep(0.5)
+    assert await stored(carol, other, bob) is None
+    await confirm(bob, f"<release topic='{other}'/>")
+    await positions_of(carol, bob, lambda p: p.get("delivered") == start.id)
+
+
+async def test_late_undelivered(who, _):
+    """A letter that the own server doesn't accept is named until a client has got it"""
+    alice, bob = await people(who, "a.test", "c.test")
+    topic, first = await alice.start("Hello", bob)
+    await bob.reads("Hello")
+    raw = secrets.token_bytes(11_800_000)  # c.test takes less than the service
+    big = await alice.post(topic, "Big", bare(alice, bob), files=f"<file size='{len(raw)}' sha256='{sha(raw)}' url='{harness.upload.put(raw)}'/>")
+    p = await positions_of(alice, bob, lambda p: p.get("undelivered"))
+    assert p.get("undelivered") == big.id
+    # What follows arrives, and the letter stays named
+    third = await says(alice, topic, "Small", (alice, bob), bob)
+    await confirm(bob)
+    p = await positions_of(alice, bob, lambda p: p.get("delivered") == third.id)
+    assert p.get("undelivered") == big.id
+    await bob.iq("set", position(1, third), topic)
+    assert (await stored(alice, topic, bob)).get("undelivered") == big.id
+    # Bob's client gets it from the topic and says so
+    assert big.id in [x.id for x in await bob.history(topic)]
+    await bob.iq("set", f"<obtained xmlns='{N}' entry='{big.id}'/>", topic)
+    p = await positions_of(alice, bob, lambda p: not p.get("undelivered"))
+    assert p.get("delivered") == third.id
+    await bob.fails("item-not-found", "set", f"<obtained xmlns='{N}' entry='{sha(b'x')}'/>", topic)
 
 
 async def test_asking(who, _):

@@ -439,6 +439,12 @@ module:hook("mls-identity-reset", function (event)
 	return load_account(event.username).reset_at;
 end);
 
+-- For mail: since when this device of the account is active
+module:hook("mls-active-device", function (event)
+	local device = load_account(event.username).devices[event.device];
+	return device and device.status == "active" and device.added or nil;
+end);
+
 -- Removes what earlier versions have stored
 module:add_timer(1, function ()
 	local users = {};

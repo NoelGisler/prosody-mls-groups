@@ -55,4 +55,4 @@ The versions above are still the ones that the modules follow as a whole. These 
 
 Open for the draft:
 
-- Mail Topics 9.5 doesn't say when undelivered='true' ends. As the server can't see any more how far a member has got, it ends with the member's next receipt.
+- Mail Topics 0.0.29: the member's own server reports delivery with `<delivered/>` once a device confirms a letter in its mailbox. 'undelivered' lists entry IDs until the member's client says `<obtained/>`. Delivery of a topic is held back with `<hold/>` and `<release/>` in the mailbox request.

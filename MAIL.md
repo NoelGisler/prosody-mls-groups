@@ -1,6 +1,6 @@
 # Mail Topics for Prosody
 
-Server side of the draft XEP *Mail Topics* (`urn:xmpp:mail-topics:1`, 0.0.12, with some later changes, see [SPEC-NOTES.md](SPEC-NOTES.md)): formatted, end-to-end encrypted letters that belong to a topic. The letters are encrypted with MLS. The server signs the record of each letter with its time of receipt, so that members can later prove what was written. It can't read any of it.
+Server side of the draft XEP *Mail Topics* (`urn:xmpp:mail-topics:1`, 0.0.12, with some later changes, including the delivery reports of 0.0.29, see [SPEC-NOTES.md](SPEC-NOTES.md)): formatted, end-to-end encrypted letters that belong to a topic. The letters are encrypted with MLS. The server signs the record of each letter with its time of receipt, so that members can later prove what was written. It can't read any of it.
 
 > **Not reviewed by a cryptographer.** The algorithms come from MLS (RFC 9420) and other published standards, and established libraries carry them out. How the draft combines them has not been checked by an expert. Don't rely on it for anything confidential before that has happened.
 

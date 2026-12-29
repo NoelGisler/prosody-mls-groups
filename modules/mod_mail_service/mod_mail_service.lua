@@ -92,7 +92,7 @@ end
 --   last      ID of the last record
 --   entries   { [ID] = { prev, part, n, order, author, data (hash of the letter), since = { [part] = true } } }
 --   owed      { [ID] = { [jid] = true } } letters that we lack, and who was added with a right to them since
---   positions { [jid] = { version, gid, epoch, data (the encrypted receipt), undelivered } }
+--   positions { [jid] = { delivered, undelivered = { ID }, version, gid, epoch, data (the encrypted receipt) } }
 --   out       { [jid] = { { id, time, what }, ..., tries } } what has not been delivered yet. 'what' as in mail.entry_element.
 --   mls       see mail_groups.lib.lua
 
@@ -226,6 +226,36 @@ local function epoch_visible(thread, position, member)
 	return false;
 end
 
+local max_undelivered = 20;
+
+local function position_of(thread, jid)
+	local position = thread.positions[jid] or {};
+	thread.positions[jid] = position;
+	if type(position.undelivered) == "string" then position.undelivered = { position.undelivered }; end -- earlier form
+	return position;
+end
+
+local function add_undelivered(thread, jid, id)
+	local position = position_of(thread, jid);
+	local list = position.undelivered or {};
+	for _, other in ipairs(list) do
+		if other == id then return false; end
+	end
+	list[#list+1] = id;
+	if #list > max_undelivered then table.remove(list, 1); end
+	position.undelivered = list;
+	return true;
+end
+
+-- Only ever forwards
+local function set_delivered(thread, jid, id)
+	local position = position_of(thread, jid);
+	local old = thread.entries[position.delivered];
+	if old and old.order >= thread.entries[id].order then return false; end
+	position.delivered = id;
+	return true;
+end
+
 local function position_element(thread, jid, viewer)
 	local position = thread.positions[jid];
 	if not position then return nil; end
@@ -235,8 +265,13 @@ local function position_element(thread, jid, viewer)
 		el.attr.version, el.attr["group-id"], el.attr.epoch = int(position.version), position.gid, int(position.epoch);
 		el:text(position.data);
 	end
-	if visible(thread.entries[position.undelivered], viewer) then el.attr.undelivered = "true"; end
-	if not (el.attr.version or el.attr.undelivered) then return nil; end
+	if visible(thread.entries[position.delivered], viewer) then el.attr.delivered = position.delivered; end
+	local list, undelivered = position.undelivered, {};
+	for _, id in ipairs(type(list) == "string" and { list } or list or {}) do
+		if visible(thread.entries[id], viewer) then undelivered[#undelivered+1] = id; end
+	end
+	if undelivered[1] then el.attr.undelivered = table.concat(undelivered, " "); end
+	if not (el.attr.version or el.attr.delivered or el.attr.undelivered) then return nil; end
 	return el;
 end
 
@@ -276,9 +311,8 @@ local function deliver_next(topic, side, jid)
 	end
 	local function give_up()
 		module:log("info", "Could not deliver an entry of %s to %s", topic.jid, jid);
-		if member_of(thread, jid) then
-			thread.positions[jid] = thread.positions[jid] or {};
-			thread.positions[jid].undelivered = next_one.id;
+		local entry = thread.entries[next_one.id];
+		if member_of(thread, jid) and entry and entry.data and add_undelivered(thread, jid, next_one.id) then
 			tell_position(topic, side, jid);
 		end
 		return done();
@@ -803,9 +837,66 @@ handlers["set:position"] = function (el, from, node)
 	if version ~= (old and old.version or 0) + 1 then
 		error(mkerr("cancel", "conflict", old and position_element(thread, from, member)));
 	end
-	thread.positions[from] = { version = version, gid = gid, epoch = epoch, data = base64.encode(data) };
+	local position = position_of(thread, from);
+	position.version, position.gid, position.epoch, position.data = version, gid, epoch, base64.encode(data);
 	save_soon(topic);
 	tell_position(topic, el.attr.side or "main", from);
+	return true;
+end
+
+-- The thread with this entry with a letter, if the member may know of it
+local function thread_of_entry(topic, jid, id)
+	for side, thread in pairs(topic.data.threads) do
+		if thread.entries[id] then
+			local member = member_of(thread, jid);
+			if member and thread.entries[id].data and visible(thread.entries[id], member) then return thread, side; end
+		end
+	end
+	error(unknown());
+end
+
+-- From the member's own server: what a device has confirmed, and what none will (section 9.5)
+handlers["set:delivered"] = function (el, from, node, sender)
+	if sender ~= from then error(mkerr("auth", "forbidden")); end -- not for clients
+	local topic = get_topic(node);
+	if not topic then error(unknown()); end
+	local missing = each(el, "missing");
+	if #missing > 1000 or not el.attr.entry and not missing[1] then error(bad("Invalid <delivered/>")); end
+	local changed = {};
+	-- Everything is checked before anything is changed
+	local thread, side = nil, nil;
+	if el.attr.entry then thread, side = thread_of_entry(topic, from, el.attr.entry); end
+	local lost = {};
+	for i, m in ipairs(missing) do
+		local other, other_side = thread_of_entry(topic, from, m.attr.entry);
+		lost[i] = { other, other_side, m.attr.entry };
+	end
+	if thread and set_delivered(thread, from, el.attr.entry) then changed[side] = true; end
+	for _, item in ipairs(lost) do
+		if add_undelivered(item[1], from, item[3]) then changed[item[2]] = true; end
+	end
+	if next(changed) then save_soon(topic); end
+	for changed_side in pairs(changed) do tell_position(topic, changed_side, from); end
+	return true;
+end
+
+-- From a member's client: it has got a letter after all
+handlers["set:obtained"] = function (el, from, node)
+	local topic = get_topic(node);
+	if not topic then error(unknown()); end
+	local id = el.attr.entry;
+	local thread, side = thread_of_entry(topic, from, id);
+	local position = position_of(thread, from);
+	for i, other in ipairs(position.undelivered or {}) do
+		if other == id then
+			table.remove(position.undelivered, i);
+			if not position.undelivered[1] then position.undelivered = nil; end
+			set_delivered(thread, from, id);
+			save_soon(topic);
+			tell_position(topic, side, from);
+			break;
+		end
+	end
 	return true;
 end
 
@@ -903,7 +994,7 @@ module:hook("iq/bare", function (event)
 	local handler = el.attr.xmlns == xmlns_mail and handlers[stanza.attr.type..":"..el.name];
 	if not handler then return; end
 	return mail.handler(function ()
-		return handler(el, jid_bare(stanza.attr.from), (jid_split(stanza.attr.to)));
+		return handler(el, jid_bare(stanza.attr.from), (jid_split(stanza.attr.to)), stanza.attr.from);
 	end)(event);
 end);
 

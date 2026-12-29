@@ -57,10 +57,14 @@ local member_map = module:open_store("mail1_member", "map");
 local left_store = module:open_store("mail1_left"); -- by user: { [topic] = { time, block, pending, told } }
 local left_map = module:open_store("mail1_left", "map");
 local account_store = module:open_store("mail1_account"); -- { enabled, lost (the identity reset that was announced) }
+local report_store = module:open_store("mail1_delivered"); -- by user: { [topic and side] = what the topic has not been told yet }
+local report_map = module:open_store("mail1_delivered", "map");
+local held_store = module:open_store("mail1_held"); -- by user: { [topic] = true }: delivery is not reported for these
+local held_map = module:open_store("mail1_held", "map");
 local old_author_store = module:open_store("mail1_correspondents"); -- no longer kept, emptied at the start
 local notice_store = module:open_store("mail1_notices"); -- by user: { time, stamp, to = { [jid] = true } }
 
-local all_stores = { key_store, topic_key_store, private_store, meta_store, index_store, settings_store, member_store, left_store, old_author_store, notice_store, account_store };
+local all_stores = { key_store, topic_key_store, private_store, meta_store, index_store, settings_store, member_store, left_store, old_author_store, notice_store, account_store, report_store, held_store };
 
 local function must(what, ok, err)
 	if not ok then error("Could not store "..what..": "..tostring(err)); end
@@ -398,7 +402,7 @@ local function size_of(entry)
 end
 
 -- Stores an entry whose letter and files were collected in 'held'
-local function store_entry(username, topic, entry, held, backup)
+local function store_entry(username, topic, entry, held, backup, report)
 	local record, me = entry.record, username.."@"..host;
 	local key = item_key(username, topic, entry.id);
 	must("an entry for "..username, item_store:set(key, {
@@ -413,6 +417,8 @@ local function store_entry(username, topic, entry, held, backup)
 		kind = "entry", topic = topic, id = entry.id, author = record.data and record.author ~= me and record.author or nil, side = record.side, time = now(), size = size_of(entry), prev = record.previous;
 		key = record.data and record.group and record.epoch and key_name(record.group, record.epoch) or nil;
 		first = first or nil, missing = record.data and not held.data or nil, backup = backup or nil;
+		-- Whether the topic is still to be told that it was delivered (section 9.5)
+		report = report and record.data ~= nil and held.data ~= nil and record.author ~= me or nil;
 	});
 end
 
@@ -437,8 +443,102 @@ local function has_entry(username, topic, entry)
 	return item_store:get(item_key(username, topic, entry.id)) ~= nil;
 end
 
-local function get_mailbox(el, username)
+-- Reporting delivery (section 9.5) ---------------------------------------------------------
+
+local reports = {}; -- { [username] = { [key] = { sending, tries } } }: what is waiting to be sent
+
+local function send_report(username, key)
+	local report = report_map:get(username, key);
+	local waiting = reports[username] or {};
+	local task = waiting[key] or { tries = 0 };
+	reports[username], waiting[key] = waiting, task;
+	if not report then waiting[key] = nil; return; end
+	if task.sending then return; end
+	task.sending, task.tries = true, task.tries + 1;
+
+	local el, sent = elem("delivered", { entry = report.entry }), {};
+	for id in pairs(report.missing or {}) do
+		el:tag("missing", { entry = id }):up();
+		sent[#sent+1] = id;
+	end
+	local entry = report.entry;
+	local function finished()
+		task.sending, task.tries = nil, 0;
+		local current = report_map:get(username, key);
+		if not current then waiting[key] = nil; return; end
+		for _, id in ipairs(sent) do
+			if current.missing then current.missing[id] = nil; end
+		end
+		if current.entry == entry then current.entry = nil; end
+		if current.missing and not next(current.missing) then current.missing = nil; end
+		if not current.entry and not current.missing then
+			waiting[key] = nil;
+			report_map:set(username, key, nil);
+		else
+			report_map:set(username, key, current);
+			send_report(username, key);
+		end
+	end
+	mail.send_iq("set", username.."@"..host, report.topic, el):next(finished, function (e)
+		task.sending = nil;
+		-- Only an error of the type 'wait', or no reply at all, is worth another try
+		if type(e) == "table" and e.type and e.type ~= "wait" or now() - report.time > 7 * 86400 then
+			waiting[key] = nil;
+			report_map:set(username, key, nil);
+		elseif task.tries < 5 then
+			module:add_timer(mail.backoff(task.tries), function ()
+				if waiting[key] == task then send_report(username, key); end
+			end);
+		end
+	end):catch(function (e) module:log("error", "Reporting delivery to %s: %s", report.topic, e); end);
+end
+
+local function add_report(username, item, missing)
+	local key = item.topic.." "..(item.side or "");
+	local report = report_map:get(username, key) or { topic = item.topic };
+	report.time = now();
+	if missing then
+		report.missing = report.missing or {};
+		report.missing[item.id] = true;
+	else
+		report.entry = item.id;
+	end
+	must("a delivery report of "..username, report_map:set(username, key, report));
+	return key;
+end
+
+-- A device has confirmed everything up to 'after'. Only devices that were active when an entry arrived count,
+-- as others usually can't decrypt it.
+local function note_delivered(box, origin, after)
+	local username = box.username;
+	local added = origin.mls_device and module:fire_event("mls-active-device", { username = username, device = origin.mls_device });
+	local held, keys = held_store:get(username) or {}, {};
+	for _, cursor in ipairs(box.list) do
+		local item = box.items[cursor];
+		if item.kind == "entry" and item.report then
+			if added and cursor <= after and item.time >= added and item.report ~= "confirmed" then
+				item.report = "confirmed";
+				save_item(box, cursor);
+			end
+			if item.report == "confirmed" and not held[item.topic] then
+				keys[add_report(username, item)] = true; -- the latest of each thread remains
+				item.report = nil;
+				save_item(box, cursor);
+			end
+		end
+	end
+	for key in pairs(keys) do send_report(username, key); end
+end
+
+local function get_mailbox(el, username, origin)
 	local box = get_box(username);
+	for _, child in ipairs(el.tags) do
+		if child.name == "hold" or child.name == "release" then
+			local topic = child.attr.topic;
+			if not topic or not mail.is_account(topic) then error(bad("Invalid 'topic'")); end
+			must("a held topic of "..username, held_map:set(username, topic, child.name == "hold" or nil));
+		end
+	end
 	local reply = elem("mailbox");
 	local after = 0;
 	if el.attr.after then
@@ -454,6 +554,8 @@ local function get_mailbox(el, username)
 			end
 		end
 	end
+	-- 'after' is 0 here if it was missing or not from this mailbox
+	note_delivered(box, origin, after);
 	local max = math.min(tonumber(el.attr.max) or 50, max_page);
 	local cursor, count, bytes, complete = after, 0, 0, true;
 	for _, c in ipairs(box.list) do
@@ -827,7 +929,7 @@ local function deliver(el, stanza)
 						set_settings(username, topic, settings);
 					end
 				end
-				store_entry(username, topic, entry, held, backup);
+				store_entry(username, topic, entry, held, backup, true);
 				note_member(username, topic, record);
 				after();
 				announce(username, box, settings.muted or record.author == me);
@@ -1021,7 +1123,14 @@ module:daily("Delete old mail", function ()
 		if old[1] then
 			box.purged = math.max(box.purged, old[#old]);
 			save_meta(box);
-			for _, cursor in ipairs(old) do drop(box, cursor); end
+			local keys = {};
+			for _, cursor in ipairs(old) do
+				local item = box.items[cursor];
+				-- No device has had it: the author should know
+				if item.kind == "entry" and item.report == true then keys[add_report(username, item, true)] = true; end
+				drop(box, cursor);
+			end
+			for key in pairs(keys) do send_report(username, key); end
 			module:log("debug", "Deleted %d old entries of %s", #old, username);
 		end
 	end
@@ -1038,6 +1147,12 @@ end);
 module:hourly("Repeat mail departures and notices", function ()
 	for _, task in pairs(leaving) do send_leave(task.username, task.topic); end
 	for username in pairs(notices) do send_notices(username); end
+	for username, waiting in pairs(reports) do
+		for key, task in pairs(waiting) do
+			task.tries = 0;
+			send_report(username, key);
+		end
+	end
 end);
 
 module:add_timer(module:get_option_number("mail_startup_delay", 10), function ()
@@ -1048,6 +1163,9 @@ module:add_timer(module:get_option_number("mail_startup_delay", 10), function ()
 		end
 	end
 	for _, username in ipairs(users_of(notice_store)) do send_notices(username); end
+	for _, username in ipairs(users_of(report_store)) do
+		for key in pairs(report_store:get(username) or {}) do send_report(username, key); end
+	end
 end);
 
 module:hook_global("user-deleted", function (event)
@@ -1059,7 +1177,7 @@ module:hook_global("user-deleted", function (event)
 		for i, cursor in ipairs(box.list) do cursors[i] = cursor; end
 		for _, cursor in ipairs(cursors) do drop(box, cursor); end
 	end
-	boxes[username], notices[username] = nil, nil;
+	boxes[username], notices[username], reports[username] = nil, nil, nil;
 	recent:set(username, nil);
 	for _, store in ipairs(all_stores) do store:set(username, nil); end
 end);

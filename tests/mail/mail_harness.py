@@ -99,6 +99,7 @@ mail_retention_days = {a.retention}  mail_service_retention_days = {a.retention}
 VirtualHost "{host}"
   http_external_url = "https://{host}:5281/"
   modules_enabled = {{ "mail_accounts", "recovery_code", "mail_test" }}
+  {"mail_max_file = 11500000" if host == "c.test" else ""}
 {tls(host)}{component}''')
 
     def start(self):
