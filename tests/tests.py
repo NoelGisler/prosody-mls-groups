@@ -1,5 +1,5 @@
 """The scenarios. Each uses accounts of its own, so they run at the same time."""
-import asyncio, base64, hashlib, os, secrets
+import asyncio, urllib.error, urllib.parse, urllib.request, base64, hashlib, os, secrets
 import harness, datetime
 import xml.etree.ElementTree as ET
 from harness import channel_of, C, GC, RC, G, M, MAM, SID, HINTS, Device, Error, b64, SR, RSM
@@ -803,6 +803,37 @@ async def test_contact_flags(who, _):
     id2 = await say(alice, bob.bare, "two", bob)
     await bob.ack()
     await receipt(alice, id2)
+
+
+async def test_delete_file(who, _):
+    """A device deletes a file that was only for it (Encrypted Device Sync, section 6.6)"""
+    alice, bob = [await who(u, h).setup() for u, h in (("alice", "a.test"), ("bob", "b.test"))]
+    UP, DS = "urn:xmpp:http:upload:0", "urn:xmpp:device-sync:0"
+    info = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", "upload.a.test"))[0]
+    assert info.find(f"{{*}}feature[@var='{DS}#delete-file']") is not None
+
+    slot = (await alice.iq("get", f"<request xmlns='{UP}' filename='portion' size='5'/>", "upload.a.test"))[0]
+    put, get = slot.find(f"{{{UP}}}put"), slot.find(f"{{{UP}}}get").get("url")
+    path = urllib.parse.urlparse(get).path
+
+    def http(method, data=None, headers={}):
+        q = urllib.request.Request(f"http://127.0.0.1:5280{path}", data, {"Host": "upload.a.test", **headers}, method=method)
+        try:
+            with urllib.request.urlopen(q) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    delete = f"<delete-file xmlns='{DS}' url='{get}'/>"
+    await alice.fails("item-not-found", "set", delete, "upload.a.test")
+    auth = put.find(f"{{{UP}}}header").text
+    assert await asyncio.to_thread(http, "PUT", b"12345", {"Authorization": auth}) == 201
+    assert await asyncio.to_thread(http, "GET") == 200
+    await bob.fails("item-not-found", "set", delete, "upload.a.test")
+    assert await asyncio.to_thread(http, "GET") == 200
+    await alice.iq("set", delete, "upload.a.test")
+    assert await asyncio.to_thread(http, "GET") in (404, 410)
+    await alice.fails("item-not-found", "set", delete, "upload.a.test")
 
 
 async def test_group_invitation(who, _):

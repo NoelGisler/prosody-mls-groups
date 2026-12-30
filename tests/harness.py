@@ -28,7 +28,9 @@ class Server:
         for u in users:
             open(f"{accounts}/{u.replace('-', '%2d')}.dat", "w").write('return { ["password"] = "x" };')
         component = 'Component "groups.a.test" "group_service"\n  modules_enabled = { "run_tasks", "group_calls" }\n  http_external_url = "https://groups.a.test/"\n' if host == "a.test" else ""
-        open(self.dir + "/hosts", "w").write("127.0.0.1 a.test groups.a.test\n127.0.0.2 b.test\n")
+        if host == "a.test":
+            component += 'Component "upload.a.test" "http_file_share"\n  modules_enabled = { "device_sync" }\n  http_external_url = "http://upload.a.test/"\n'
+        open(self.dir + "/hosts", "w").write("127.0.0.1 a.test groups.a.test upload.a.test\n127.0.0.2 b.test\n")
         if shared_http:
             extra += f'\nhttp_host = "{host}"'
             component = component.replace('  http_external_url = "https://groups.a.test/"\n', "")
