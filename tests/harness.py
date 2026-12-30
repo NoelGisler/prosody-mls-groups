@@ -63,6 +63,7 @@ account_groups_startup_check = 1
 mls_dormant_days = 0.00004 -- 3.5 seconds
 archive_expires_after = "30d"
 mls_report_interval = 1
+contact_permissions_offline_delay = 2
 mls_cache_stranger_messages = 10
 account_groups_stored_delay = 1
 account_groups_stored_interval = 2
@@ -74,7 +75,7 @@ calls_ring_time = 6
 group_calls_max_participants = 3
 {extra}
 VirtualHost "{host}"
-  modules_enabled = {{ "mls", "account_groups", "calls", "recovery_code", {'"cloud_notify",' if push else ""} "run_tasks" }}
+  modules_enabled = {{ "mls", "account_groups", "calls", "recovery_code", "contact_permissions", "profiles", {'"cloud_notify",' if push else ""} "run_tasks" }}
 {component}''')
 
     def start(self):

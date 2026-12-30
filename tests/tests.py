@@ -683,6 +683,128 @@ async def test_group_info(who, _):
     await alice.fails("not-allowed", "set", f"<change xmlns='{G}'><policy type='groupchat'/></change>", g)
 
 
+CP, PR = "urn:xmpp:contact-permissions:0", "urn:xmpp:profile:0"
+
+
+async def permit(client, content):
+    r = await client.iq("set", f"<change xmlns='{CP}'>{content}</change>", client.bare)
+    return int(r[0].get("version"))
+
+
+async def test_contact_permissions(who, _):
+    """The list replaces the roster: flags, strangers and the online status"""
+    alice, bob, carol = [await who(u, h).setup() for u, h in (("alice", "a.test"), ("bob", "b.test"), ("carol", "b.test"))]
+    laptop = await who("alice", "a.test", "laptop").setup(first=False)
+    info = (await bob.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", alice.bare))[0]
+    for feature in (CP, PR):
+        assert info.find(f"{{*}}feature[@var='{feature}']") is not None, "not told to non-contacts"
+
+    empty = (await alice.iq("get", f"<list xmlns='{CP}'/>", alice.bare))[0]
+    assert empty.get("version") == "0" and not list(empty)
+    version = await permit(alice, f"<contact jid='{bob.bare}' saved='true'/>")
+    await laptop.wait(lambda m: m.find(f"{{{CP}}}changed") is not None, "changed")
+    await permit(alice, f"<contact jid='{bob.bare}' calls='false'/>")
+    r = (await alice.iq("get", f"<list xmlns='{CP}' version='{version}'/>", alice.bare))[0]
+    entry = r.find(f"{{{CP}}}contact")
+    assert entry.attrib == {"jid": bob.bare, "saved": "true", "calls": "false"}, entry.attrib
+    now = r.get("version")
+    r = (await alice.iq("get", f"<list xmlns='{CP}' version='{now}'/>", alice.bare))[0]
+    assert r.get("version") == now and not list(r)
+    for bad in (f"<contact jid='{bob.bare}' name='Bob'/>", f"<contact jid='{bob.bare}' online='maybe'/>",
+                f"<contact jid='{bob.bare}'><note/></contact>", "<contact jid='a@b/c'/>"):
+        await alice.fails("bad-request", "set", f"<change xmlns='{CP}'><contact jid='{carol.bare}'/>{bad}</change>", alice.bare)
+    assert carol.bare not in ET.tostring((await alice.iq("get", f"<list xmlns='{CP}'/>", alice.bare))[0]).decode(), "not all or nothing"
+    await bob.fails("forbidden", "get", f"<list xmlns='{CP}'/>", alice.bare)
+
+    # Online status: only while an app is in use, and only for those with the flag
+    watch = f"<watch xmlns='{CP}'/>"
+    r = await bob.iq("get", watch, alice.bare)
+    assert r[0].get("state") == "false"
+    await carol.fails("service-unavailable", "get", watch, alice.bare)
+    await alice.iq("set", f"<using xmlns='{CP}' active='true'/>", alice.bare)
+    state = lambda value: lambda m: m.find(f"{{{CP}}}online") is not None and m.find(f"{{{CP}}}online").get("state") == value
+    await bob.wait(state("true"), "online")
+    bob.inbox.clear()
+    await alice.iq("set", f"<using xmlns='{CP}' active='false'/>", alice.bare)
+    await asyncio.sleep(1)
+    assert not [m for m in bob.inbox if state("false")(m)], "a short interruption shows"
+    await bob.wait(state("false"), "offline")
+    await permit(alice, f"<contact jid='{bob.bare}' online='false'/>")
+    bob.inbox.clear()
+    await alice.iq("set", f"<using xmlns='{CP}' active='true'/>", alice.bare)
+    await asyncio.sleep(1)
+    assert not [m for m in bob.inbox if m.find(f"{{{CP}}}online") is not None]
+    await bob.fails("service-unavailable", "get", watch, alice.bare)
+
+    # Strangers can write, unless the user turns that off
+    message = lambda i, to: f"<message type='chat' id='{i}' to='{to.bare}'><body>x</body><store xmlns='{HINTS}'/></message>"
+    carol.w.write(message("c1", alice).encode())
+    await alice.wait(lambda m: m.get("id") == "c1", "message of a stranger")
+    await permit(alice, "<defaults strangers='false'/>")
+    carol.w.write(message("c2", alice).encode())
+    await refused(carol, "c2", "service-unavailable")
+    await asyncio.sleep(0.3)
+    assert not await holds(alice, "c2")
+    await carol.fails("service-unavailable", "get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", alice.bare)
+    bob.w.write(message("b1", alice).encode())
+    await alice.wait(lambda m: m.get("id") == "b1", "message of a contact")
+
+
+async def test_profiles(who, _):
+    """Picture and bio are handed out by the flags, and only in their one size"""
+    alice, bob, carol = [await who(u, h).setup() for u, h in (("alice", "a.test"), ("bob", "b.test"), ("carol", "a.test"))]
+    picture, bio = b64(b"p" * 32796), b64(b"b" * 2076)
+    part = lambda name, data, key="41d8e2b6c7a90f35": f"<part name='{name}' key='{key}'>{data}</part>"
+    store = lambda content: f"<store xmlns='{PR}'>{content}</store>"
+    r = await alice.iq("set", store(part("picture", picture) + part("bio", bio)), alice.bare)
+    assert [p.get("version") for p in r[0]] == ["1", "1"]
+    for bad in (part("bio", b64(b"b" * 2075)), part("bio", bio, "XYZ"), part("name", bio), ""):
+        await alice.fails("bad-request", "set", store(bad), alice.bare)
+    await bob.fails("forbidden", "set", store(part("bio", bio)), alice.bare)
+    fetch = f"<fetch xmlns='{PR}'/>"
+    await bob.fails("service-unavailable", "get", fetch, alice.bare)
+    await permit(alice, f"<contact jid='{bob.bare}'/>")
+    r = await bob.iq("get", fetch, alice.bare)
+    assert {p.get("name"): p.text for p in r[0]} == {"picture": picture, "bio": bio}
+    r = await bob.iq("get", f"<fetch xmlns='{PR}' picture='1' bio='1'/>", alice.bare)
+    assert [(p.get("name"), p.text) for p in r[0]] == [("picture", None), ("bio", None)]
+    await permit(alice, f"<contact jid='{bob.bare}' picture='false'/>")
+    r = await bob.iq("get", fetch, alice.bare)
+    assert [p.get("name") for p in r[0]] == ["bio"]
+    await permit(alice, f"<contact jid='{bob.bare}' bio='false'/>")
+    await bob.fails("service-unavailable", "get", fetch, alice.bare)
+    await carol.fails("service-unavailable", "get", fetch, alice.bare)
+    r = await alice.iq("get", fetch, alice.bare)
+    await bob.fails("service-unavailable", "get", fetch, "nobody@a.test")
+
+
+async def test_contact_flags(who, _):
+    """The flags decide about invitations and receipts"""
+    alice, bob = await who("alice", "a.test").setup(), await who("bob", "b.test").setup()
+    # Bob has written to nobody and saved nobody, but Alice is known to him
+    await permit(bob, f"<contact jid='{alice.bare}' delivered='false'/>")
+    async def invited(name):
+        r = (await alice.iq("set", f"<create xmlns='{G}' service='{SERVICE}'>{det(name)}<member jid='{bob.bare}'/></create>"))[0]
+        return (await bob.spaces())[0][r.get("jid")].get("status")
+
+    assert await invited("unsaved") == "invited"
+    await permit(bob, f"<contact jid='{alice.bare}' saved='true'/>")
+    assert await invited("saved") == "member"
+    await permit(bob, f"<contact jid='{alice.bare}' saved='false'/>")
+    await bob.manage()
+    await alice.start(bob.bare)
+    ep = await alice.commit(bob.bare)
+    await bob.at_epoch(alice.bare, ep)
+    id_ = await say(alice, bob.bare, "one", bob)
+    await bob.ack()
+    await asyncio.sleep(7)
+    assert id_ not in receipts(alice)
+    await permit(bob, f"<contact jid='{alice.bare}' delivered=''/>")
+    id2 = await say(alice, bob.bare, "two", bob)
+    await bob.ack()
+    await receipt(alice, id2)
+
+
 async def test_group_invitation(who, _):
     """Strangers are asked"""
     alice, bob, carol = await who("alice", "a.test").setup(), await who("bob", "b.test").setup(), await who("carol", "a.test").setup()

@@ -60,6 +60,13 @@ local function roster_item(username, jid)
 	return roster and roster[jid];
 end
 
+-- What Contact Permissions says, or the roster as long as the account has no list
+local function contact_may(username, jid, flag)
+	local allowed = module:fire_event("contact-permission", { username = username, jid = jid, flag = flag });
+	if allowed ~= nil then return allowed; end
+	return roster_item(username, jid) ~= nil;
+end
+
 local function is_blocked(username, jid)
 	local list = module:open_store("blocklist"):get(username);
 	if not list then return false; end
@@ -312,10 +319,9 @@ local function add(username, origin, stanza, id)
 			end
 		end
 	elseif (kind == "chat" or kind == "normal") and from ~= me then
-		local contact = roster_item(username, from);
-		if not contact then item.stranger = true; end
+		if not contact_may(username, from, "known") then item.stranger = true; end
 		if stanza.attr.id and stanza:get_child("encrypted", xmlns_mls) and not stanza:get_child("no-store", xmlns_hints)
-		and contact and not is_blocked(username, from) then
+		and contact_may(username, from, "delivered") and not is_blocked(username, from) then
 			item.receipt = { to = from, id = stanza.attr.id };
 		end
 	end

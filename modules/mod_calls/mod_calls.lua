@@ -47,7 +47,10 @@ local function has_blocked(username, jid)
 	return list ~= nil and (list[jid] or list[domain]) and true or false;
 end
 
-local function in_roster(username, jid)
+-- What Contact Permissions says about 'jid', or the roster as long as there is no list
+local function contact_may(username, jid, flag)
+	local allowed = module:fire_event("contact-permission", { username = username, jid = jid, flag = flag });
+	if allowed ~= nil then return allowed; end
 	local roster = rostermanager.load_roster(username, host);
 	return roster ~= nil and roster[jid] ~= nil;
 end
@@ -137,7 +140,7 @@ handlers["set:join"] = function (r)
 		return chat and lib.check_device(chat, r.from, device);
 	end
 	function r.may_start()
-		if not own_user and not allow_strangers and not in_roster(r.username, r.from) then return mkerr("auth", "forbidden"); end
+		if not own_user and not allow_strangers and not contact_may(r.username, r.from, "known") then return mkerr("auth", "forbidden"); end
 		if not may_start(r.from) then return mkerr("wait", "resource-constraint", nil, "Too many calls"); end
 	end
 	function r.started(call)
@@ -302,20 +305,23 @@ local function push(username, stanza)
 	local started = call_child(stanza, "started");
 	if not started or not started.attr.call or not lib.bool(started.attr.ring) then return; end
 	local with = started.attr.with;
-	if not with or from ~= jid and from ~= with or started.attr.actor == jid or not in_roster(username, with) then return; end
+	if not with or from ~= jid and from ~= with or started.attr.actor == jid then return; end
+	-- Without the flag, the same push notification as for a message
+	local important = contact_may(username, with, "calls");
 	-- It could have been on its way for long. Some room for clocks that differ.
 	local stamp = datetime.parse(started.attr.stamp or "");
 	if not stamp or stamp < now() - ring_time - 15 then return; end
 	local key = username.." "..started.attr.call;
 	if known_calls:get(key) then return; end
 	known_calls:set(key, true);
-	pushing = true;
+	pushing = important and "important" or "plain";
 	local ok, err = pcall(module.fire_event, module, "cloud-notify-ping", { user = username });
 	pushing = false;
 	if not ok then module:log("error", "Could not send push notifications: %s", err); end
 end
 
 module:hook("cloud_notify/push", function (event)
+	if pushing == "plain" then return; end
 	if pushing then
 		-- The same sign of importance as for a message with text, on which push services rely
 		local form = event.notification_payload and event.notification_payload:get_child("x", "jabber:x:data");

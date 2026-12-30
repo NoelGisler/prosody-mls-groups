@@ -983,6 +983,8 @@ end
 
 local function trusts(username, inviter)
 	if inviter == username.."@"..host then return true; end
+	local allowed = module:fire_event("contact-permission", { username = username, jid = inviter, flag = "groups" });
+	if allowed ~= nil then return allowed; end
 	local roster = rostermanager.load_roster(username, host);
 	local item = roster and roster[inviter];
 	return item and (item.subscription == "both" or item.subscription == "to");
@@ -998,6 +1000,11 @@ from_space["set:offer"] = function (origin, stanza, username, el)
 		origin.send(st.reply(stanza):tag("offered", { xmlns = xmlns_groups, status = status }));
 	end
 	if is_blocked(username, jid) or inviter and is_blocked(username, inviter) then return reply("pending"); end
+	-- A user who wants no contact from strangers doesn't see their invitations
+	if not space and inviter
+	and module:fire_event("contact-permission", { username = username, jid = inviter, flag = "refused" }) then
+		return reply("pending");
+	end
 
 	local details, kind = sealed(el), space_type(el.attr.type);
 	if space and space.status == "member" then

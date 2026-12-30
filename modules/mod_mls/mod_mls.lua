@@ -463,6 +463,8 @@ local wanted = cache.new(1000); -- "user peer" that one of our clients talks to
 local claim_throttles = cache.new(10000);
 
 local function peer_in_roster(username, jid)
+	local known = module:fire_event("contact-permission", { username = username, jid = jid, flag = "known" });
+	if known ~= nil then return known; end
 	local roster = rostermanager.load_roster(username, host);
 	local item = roster and roster[jid];
 	return item and item.subscription ~= "none";
@@ -475,7 +477,8 @@ local function may_claim(username, from, with)
 	end
 	if from == username.."@"..host then return true; end
 	if with ~= from then return false; end
-	return wanted:get(username.." "..from) or peer_in_roster(username, from) or allow_strangers;
+	if wanted:get(username.." "..from) or peer_in_roster(username, from) then return true; end
+	return allow_strangers and not module:fire_event("contact-permission", { username = username, jid = from, flag = "refused" });
 end
 
 -- Hands out KeyPackages. 'service' is told about changed devices from now on.
