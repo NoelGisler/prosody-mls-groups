@@ -89,8 +89,7 @@ client_https_ssl = {{ cafile = "{root}/certs/ca.pem" }}
 mail_trusted_upload_hosts = {{ "upload.a.test", "mail.a.test", "mail.b.test" }}
 mail_startup_delay = 1  mail_service_startup_delay = 1
 mail_service_deliver_timeout = 20
-mail_backup_limit = 60000
-mail_stranger_topics_per_day = 12
+mail_stranger_topics_per_day = 12  mail_stranger_topics_per_author = 8  mail_stranger_topics_per_server = 10
 mail_service_max_letter = 200000  mail_service_max_file = 12000000
 mls_claims_per_hour = 200
 mail_service_prepare_timeout = 3  mail_service_ended_group_days = 0.000005
@@ -212,7 +211,6 @@ class Record:
         assert (self.meta is None) == (self.gid is None) == (self.identity is None)
         self.data_el, self.files, self.under = el.find(T + "data"), el.findall(T + "file"), el.get("topic")
         self.group = [c for c in el if c.tag in (T + "commit-file", TM + "commit", TM + "welcome")]
-        self.stored_key = el.find(T + "topic-key")
         self.letter = self.text = self.kept = None
 
     def data(self):
@@ -227,11 +225,26 @@ class Record:
         return f"<entry xmlns='{N}'><record>{self.jws}</record>" + (f"<data>{d}</data>" if d else "") + key + "</entry>"
 
 
+fetched = {}  # files are only there until the mailbox deletes the entry, so a client keeps what it has downloaded
+
+
 def content_of(el, check=None):
-    raw = download(el.get("url"), certs) if el.get("url") else bin_(el.text)
+    url = el.get("url")
+    if url and url not in fetched:
+        fetched[url] = download(url, certs)
+    raw = fetched[url] if url else bin_(el.text)
     check = el if check is None and el.get("url") else check
     assert check is None or len(raw) == int(check.get("size")) and sha(raw) == check.get("sha256"), "data doesn't agree with its hash"
     return raw
+
+
+def download_all(el):
+    """Everything of an entry that is not in the stanza, and what that refers to"""
+    for child in el.iter():
+        if child.get("url"):
+            raw = content_of(child)
+            if child.tag == T + "commit-file":
+                download_all(ET.fromstring(raw))
 
 
 def commit_of(el):
@@ -245,13 +258,18 @@ def commit_of(el):
 
 class Mail(Device):
     """A client that keeps its mail and checks what the specification tells it to check"""
-    mail_keys = {}  # of the accounts; clients would hand them on by chat
+    topic_keys = {}  # of the accounts; a device that lacks one asks the others in the chat with oneself
     services = {}  # signing keys of the services
     devices = {}  # MLS signature key: account and device, as in the DeviceCertificate
     stores_keys = True
 
     def handle(self, el):
         pass  # the Device of the other tests takes part in chats
+
+    async def connect(self):
+        await super().connect()
+        if getattr(self, "lock", None):  # again: the server has to know which device asks for the mailbox
+            await self.iq("get", f"<devices xmlns='{M}' device='{self.id}'/>")
 
     async def setup(self, first=True, packages=30, mail=True, reset=False):
         await self.connect()
@@ -274,32 +292,20 @@ class Mail(Device):
         if packages:
             await self.publish(packages)
         if first and mail:
-            k = (await self.iq("get", f"<mail-key xmlns='{N}'/>"))[0]
-            assert k.get("id") is None and not k.text
-            Mail.mail_keys[self.bare] = secrets.token_hex(16), secrets.token_bytes(32)
-            await self.iq("set", self.mail_key_xml())
+            assert (await self.iq("get", f"<account xmlns='{N}'/>"))[0].get("enabled") == "false"
+            await self.iq("set", f"<account xmlns='{N}' enabled='true'/>")
         self.lock, self.repeated = asyncio.Lock(), None
         self.cursor, self.threads, self.entries, self.items, self.keys = None, {}, {}, [], {}
+        # A client that uses mail asks for its mailbox at once. From then on, the server waits for its device.
+        await self.iq("get", f"<mailbox xmlns='{N}' max='0'/>")
         return self
-
-    def mail_key_xml(self, id_=None, attr="", size=76):
-        self.backup = b64(secrets.token_bytes(size))
-        return f"<mail-key xmlns='{N}' id='{id_ or self.mail_keys[self.bare][0]}'{attr}>{self.backup}</mail-key>"
 
     # Keys
 
-    def wrapping_key(self):
-        return HKDF(SHA256(), 32, None, b"XMPP Mail Topic Keys v1").derive(self.mail_keys[self.bare][1])
-
-    def key_xml(self, topic, side, gid, epoch, key, attr=""):
-        s = f" side='{side}'" if side else ""
-        return f"<topic-key topic='{topic}'{s} group-id='{gid}' epoch='{epoch}'{attr}>{b64(aes_key_wrap(self.wrapping_key(), key))}</topic-key>"
-
-    async def store_key(self, topic, side, gid, epoch, key):
+    def store_key(self, gid, epoch, key):
         self.keys[gid, epoch] = key
-        if not self.stores_keys:
-            return
-        await self.iq("set", f"<topic-keys xmlns='{N}' mail-key='{self.mail_keys[self.bare][0]}'>{self.key_xml(topic, side, gid, epoch, key)}</topic-keys>")
+        if self.stores_keys:
+            Mail.topic_keys.setdefault(self.bare, {})[gid, epoch] = key
 
     async def service_keys(self, service):
         r = (await self.iq("get", f"<signing-keys xmlns='{N}'/>", service))[0]
@@ -319,7 +325,7 @@ class Mail(Device):
         e = self.m("epoch", conv=conv)
         if (e["group_id"], e["epoch"]) not in self.keys:
             k = self.m("export", conv=conv, label=LABEL, context="", length=32)["secret"]
-            await self.store_key(topic, side, e["group_id"], e["epoch"], bin_(k))
+            self.store_key(e["group_id"], e["epoch"], bin_(k))
 
     def check_members(self, conv, members):
         accounts = {a for _, a, _ in self.m("members", conv=conv)["list"]}
@@ -406,9 +412,8 @@ class Mail(Device):
         if kid not in Mail.services.get(service, {}):
             await self.service_keys(service)
         verify(r.jws, "xmpp-mail-record", lambda h: Mail.services[service][h["kid"]])
-        if r.stored_key is not None and (r.gid, r.epoch) not in self.keys:
-            assert (r.stored_key.get("group-id"), int(r.stored_key.get("epoch"))) == (r.gid, r.epoch)
-            self.keys[r.gid, r.epoch] = aes_key_unwrap(self.wrapping_key(), bin_(r.stored_key.text))
+        if (r.gid, r.epoch) not in self.keys and (r.gid, r.epoch) in Mail.topic_keys.get(self.bare, {}):
+            self.keys[r.gid, r.epoch] = Mail.topic_keys[self.bare][r.gid, r.epoch]
         if r.meta is None or r.letter is not None or r.data_el is None or (r.gid, r.epoch) not in self.keys:
             return
         data = bin_(await asyncio.to_thread(r.data))
@@ -434,7 +439,7 @@ class Mail(Device):
             for k in r.keys:
                 name = k.get("group-id"), int(k.get("epoch"))
                 if name not in self.keys:
-                    await self.store_key(r.topic, r.keys.get("side"), *name, bin_(k.text))
+                    self.store_key(*name, bin_(k.text))
             for x in [x for l in (*self.threads.values(), *self.entries.values()) for x in l]:
                 await self.check(x)
 
@@ -456,6 +461,7 @@ class Mail(Device):
                     continue
                 r = Record(el)
                 assert r.gid or not r.group
+                await asyncio.to_thread(download_all, el)  # before it confirms the entry
                 await self.follow(r.topic, r.side, r.gid, r.group)
                 if r.group and self.epoch(self.address(r.topic, r.side)) == r.epoch:
                     self.check_members(self.address(r.topic, r.side), r.members)
@@ -585,9 +591,6 @@ class Mail(Device):
 
     async def leave(self, topic, attr=""):
         await self.iq("set", f"<leave xmlns='{N}' topic='{topic}'{attr}/>")
-
-    async def topic(self, topic, attr="", xml=""):
-        return await self.iq("set", f"<topic xmlns='{N}' jid='{topic}' {attr}>{xml}</topic>")
 
     async def run_tasks(self, *hosts):
         for h in hosts:

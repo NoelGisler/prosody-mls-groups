@@ -439,6 +439,12 @@ module:hook("mls-identity-reset", function (event)
 	return load_account(event.username).reset_at;
 end);
 
+-- For mail: a removed or dormant device no longer gets at the mailbox
+module:hook("mls-device-status", function (event)
+	local device = load_account(event.username).devices[event.device];
+	return device and device.status or nil;
+end);
+
 -- For mail: since when this device of the account is active
 module:hook("mls-active-device", function (event)
 	local device = load_account(event.username).devices[event.device];

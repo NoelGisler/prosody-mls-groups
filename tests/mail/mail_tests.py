@@ -60,106 +60,18 @@ async def become_unknown(topic, *clients):
     await clients[0].fails("item-not-found", "get", f"<history xmlns='{N}'/>", topic)
 
 
-async def test_recovery_code(who, _):
-    """The backup of the mail key is in the list of the Account Recovery Code"""
-    alice, = await people(who, "a.test")
-    rc, id_ = "urn:xmpp:recovery-code:0", "1" * 32
-
-    async def listed():
-        r = (await alice.iq("get", f"<code xmlns='{rc}'/>"))[0]
-        return {b.get("protocol"): b.get("code") for b in r}
-    assert await listed() == {N: None}
-    await alice.iq("set", f"<code xmlns='{rc}' id='{id_}'/>")
-    await alice.iq("set", f"<code xmlns='{rc}' id='{id_}'><backup protocol='{N}'/></code>")
-    assert await listed() == {N: id_}
-    await alice.iq("set", alice.mail_key_xml())
-    assert await listed() == {N: None}
-
-
-# Keys
-
-async def test_mail_key(who, _):
+async def test_old_requests(who, _):
+    """What earlier drafts kept at the server can't be written any more"""
     alice, bob = await people(who, "a.test", "b.test")
-    get = lambda x: x.iq("get", f"<mail-key xmlns='{N}'/>")
-    old = alice.mail_keys[alice.bare][0]
-    k = (await get(alice))[0]
-    assert k.get("id") == old and k.text == alice.backup
-    await bob.fails("service-unavailable", "get", f"<mail-key xmlns='{N}'/>", alice.bare)
+    for get in ("mail-key", "private", "topic-keys"):
+        await alice.fails("service-unavailable", "get", f"<{get} xmlns='{N}'/>")
+    for xml in ("mail-key", "private", "topic-keys", "topic", "store"):
+        await alice.fails("service-unavailable", "set", f"<{xml} xmlns='{N}'/>")
+    s = (await alice.iq("get", f"<storage xmlns='{N}'/>"))[0]
+    assert set(s.attrib) == {"retention", "unfetched"}, s.attrib
     await bob.fails("service-unavailable", "get", f"<mailbox xmlns='{N}'/>", alice.bare)
-    laptop = await who("alice", "a.test", "laptop").setup(False)
-    topic, first = await alice.start("Hello", bob)
-    await alice.iq("set", f"<private xmlns='{N}' version='1'>{b64(b'x')}</private>")
-    # A new backup of the same key, or another key
-    await alice.iq("set", alice.mail_key_xml())
-    new = secrets.token_hex(16)
-    await alice.fails("conflict", "set", alice.mail_key_xml(new))
-    await alice.fails("conflict", "set", alice.mail_key_xml(new, " replace='stolen'"))
-    await alice.fails("conflict", "set", alice.mail_key_xml(new, f" replace='stolen' previous='{'0' * 32}'"))
-    for xml in (alice.mail_key_xml("ABC"), alice.mail_key_xml(new, " replace='yes'"), alice.mail_key_xml(new, size=20)):
-        await alice.fails("bad-request", "set", xml)
-    await alice.iq("set", alice.mail_key_xml(new, f" replace='stolen' previous='{old}'", 124))
-    assert (await laptop.wait(lambda m: m.find(T + "mail-key") is not None, "new mail key")).find(T + "mail-key").get("id") == new
-    # Topic keys stay under the old key until they come under the new one
-    keys = lambda x: x.iq("get", f"<topic-keys xmlns='{N}'/>")
-    k = (await keys(alice))[0]
-    assert k.get("complete") == "true" and [(x.get("mail-key"), x.get("topic"), x.get("group-id"), x.get("epoch")) for x in k] == [(old, topic, first.gid, str(first.epoch))]
-    put = lambda id_, attr="": f"<topic-keys xmlns='{N}' mail-key='{id_}'>{alice.key_xml(topic, None, first.gid, first.epoch, secrets.token_bytes(32), attr)}</topic-keys>"
-    await alice.fails("conflict", "set", put(old))
-    await alice.iq("set", put(new))
-    one = (await keys(alice))[0][0]
-    assert one.get("mail-key") == new
-    # The first one stays, unless it is wrong
-    await alice.iq("set", put(new))
-    assert (await keys(alice))[0][0].text == one.text
-    await alice.iq("set", put(new, " replace='true'"))
-    assert (await keys(alice))[0][0].text != one.text
-    # Pages
-    many = "".join(alice.key_xml(topic, "0123456789abcdef", b64(b"g"), i, bytes(32)) for i in range(5))
-    await alice.iq("set", f"<topic-keys xmlns='{N}' mail-key='{new}'>{many}</topic-keys>")
-    cursor, seen = "", []
-    while True:
-        k = (await alice.iq("get", f"<topic-keys xmlns='{N}' max='4'{cursor}/>"))[0]
-        seen += [(x.get("side"), x.get("epoch")) for x in k]
-        cursor = f" after='{k.get('cursor')}'"
-        if k.get("complete") == "true":
-            break
-        assert len(k) == 4
-    assert seen == [(None, str(first.epoch)), *(("0123456789abcdef", str(i)) for i in range(5))]
-    for bad in (many.replace("epoch='1'", ""), many.replace(topic, "x"), re.sub(">[^<]+<", ">AAAA<", many)):
-        await alice.fails("bad-request", "set", f"<topic-keys xmlns='{N}' mail-key='{new}'>{bad}</topic-keys>")
-    # Starting over deletes what nobody can open
-    await alice.iq("set", alice.mail_key_xml(old, " replace='lost'"))
-    assert len((await keys(alice))[0]) == 0 and (await alice.iq("get", f"<private xmlns='{N}'/>"))[0].get("version") is None
-    laptop.items = []
-    await laptop.fetch()
-    assert not [i for i in laptop.items if i.tag == T + "private"]
-
-
-async def test_private_data(who, _):
-    alice, = await people(who, "a.test")
-    get = lambda: alice.iq("get", f"<private xmlns='{N}'/>")
-    put = lambda v, t: f"<private xmlns='{N}' version='{v}'>{b64(t)}</private>"
-    assert (await get())[0].get("version") is None
-    await alice.fails("conflict", "set", put(2, b"x"))
-    await alice.iq("set", put(1, b"one"))
-    await alice.fails("conflict", "set", put(1, b"x"))
-    await alice.iq("set", put(2, b"two"))
-    p = (await get())[0]
-    assert p.get("version") == "2" and bin_(p.text) == b"two"
-    # Other devices learn of it, also those that were not connected, and also after the retention time
-    laptop = await who("alice", "a.test", "laptop").setup(False)
-    versions = lambda: [(i.get("version"), i.text) for i in laptop.items if i.tag == T + "private"]
-    await laptop.fetch()
-    assert versions() == [("2", None)]
-    await alice.iq("set", put(3, b"three"))
-    await laptop.wait(lambda m: m.find(T + "new") is not None, "announcement")
-    await laptop.fetch()
-    assert versions() == [("2", None), ("3", None)]
-    await asyncio.sleep(2.2)
-    await alice.run_tasks("a.test")
-    laptop.cursor, laptop.items = None, []
-    await laptop.fetch()
-    assert versions() == [("3", None)]
+    r = await alice.iq("get", "<code xmlns='urn:xmpp:recovery-code:0'/>")
+    assert not list(r[0])
 
 
 async def test_limits(who, _):
@@ -176,7 +88,7 @@ async def test_limits(who, _):
     d = (await alice.iq("get", "<query xmlns='http://jabber.org/protocol/disco#info'/>", alice.bare))[0]
     assert N in [f.get("var") for f in d]
     s = (await alice.iq("get", f"<storage xmlns='{N}'/>"))[0]
-    assert s.get("unfetched") == "keep" and s.get("backup-used") == "0"
+    assert s.get("unfetched") == "keep" and int(s.get("retention")) >= 0
     k = await alice.service_keys("mail.a.test")
     assert len(k) == 1 and k[0].get("from") and k[0].get("until") is None
 
@@ -550,10 +462,10 @@ async def test_devices(who, _):
     s = side_id()
     await alice.post(topic, "Side", bare(alice, bob), "<start/>", s)
     await bob.reads("One"), await bob.reads("Side")
-    # A new device reads everything with the stored topic keys, although it is in no group
+    await confirm(bob)
+    # A new device gets nothing of what all others had. It gets older letters from them, or from an archive.
     laptop = await who("bob", "b.test", "laptop").setup(False)
-    assert (await laptop.reads("One")).number == 1 and (await laptop.reads("Side")).side == s
-    assert laptop.epoch(topic) is None
+    assert not await laptop.fetch() and laptop.epoch(topic) is None
     # The next letter adds it, even if the author thinks that nothing has changed
     r = await says(alice, topic, "Two", all_, bob, carol, laptop, at_once=True)
     assert alice.repeated == "proposals-pending" and r.epoch == 2 and laptop.epoch(topic) == 2
@@ -565,11 +477,10 @@ async def test_devices(who, _):
     # A device is removed. It can't read what comes afterwards.
     await bob.iq("set", f"<remove-device xmlns='{M}' device='{laptop.id}'/>")
     await asyncio.sleep(0.3)
-    r = await says(alice, topic, "Five", all_, bob, carol, at_once=True)
+    r = await says(alice, topic, "Five", all_, carol, at_once=True)
     assert r.epoch == 3 and len(alice.m("members", conv=topic)["list"]) == 3
-    box = (await laptop.iq("get", f"<mailbox xmlns='{N}'/>"))[0]
-    await laptop.follow(topic, None, r.gid, next(x for e in box if e.tag == T + "entry" and (x := Record(e)).id == r.id).group)
-    assert (r.gid, 3) not in laptop.keys and laptop.epoch(topic) is None
+    await laptop.fails("not-allowed", "get", f"<mailbox xmlns='{N}'/>")
+    assert (r.gid, 3) not in laptop.keys
     # What it wrote before remains valid
     assert "Three" in [x.text for x in await bob.history(topic)]
     # Somebody without any device gets the letters, but can't read them
@@ -854,106 +765,97 @@ async def test_files(who, _):
 
 # The mailbox and the backup
 
-async def test_late_backup(who, _):
-    alice, bob = await people(who, "a.test", "b.test")
-    topic, first = await alice.start("One", bob)
-    await bob.reads("One")
-    r2 = await says(alice, topic, "Two", (alice, bob))
-    laptop = await who("bob", "b.test", "laptop").setup(False)
-    # Nobody has downloaded the second letter, as only 'after' tells that something was stored
-    await asyncio.sleep(2.2)
-    await bob.run_tasks("b.test")
-    await laptop.fetch()
-    assert [r.text for r in laptop.threads[topic, None]] == ["One", "Two"], "letters that no device has are kept"
-    await bob.fetch(), await bob.fetch()
-    await bob.run_tasks("b.test")
-    new = await who("bob", "b.test", "tablet").setup(False)
-    assert not await new.fetch()
-    b = (await bob.iq("get", f"<mailbox xmlns='{N}' after='1'/>"))[0]
-    assert b.get("gap") == "true" and b.get("complete") == "true"
-    b = (await bob.iq("get", f"<mailbox xmlns='{N}' after='{bob.cursor}'/>"))[0]
-    assert b.get("gap") is None
-    b = (await bob.iq("get", f"<mailbox xmlns='{N}' after='999999'/>"))[0]
-    assert b.get("gap") == "true"
-
-    # The backup asks for what is missing
-    r3 = await says(alice, topic, "Three", (alice, bob), bob)
-    k = (await bob.topic(topic, "keep='yes'"))[0]
-    assert [m.get("entry") for m in k.findall(T + "missing")] == [r2.id] and not k.findall(T + "missing-key") and 0 < int(k.get("backup-used")) < 5000
-    mine = bob.threads[topic, None]
-    store = lambda *e, t=topic: f"<store xmlns='{N}' topic='{t}'>{''.join(e)}</store>"
-    key = lambda r: bob.key_xml(topic, None, r.gid, r.epoch, bob.keys[r.gid, r.epoch], f" mail-key='{bob.mail_keys[bob.bare][0]}'")
-    await bob.fails("not-allowed", "set", store(mine[1].xml(key(mine[1])), t="x@mail.a.test"))
-    await bob.fails("bad-request", "set", store(mine[1].xml(key(mine[1]).replace("epoch='1'", "epoch='2'"))))
-    await bob.iq("set", store(mine[1].xml(key(mine[1])), mine[0].xml()))
-    k = (await bob.topic(topic, "keep='yes'"))[0]
-    assert len(k) == 0
-    used = int(k.get("backup-used"))
-    # A letter whose key nobody has stored is no backup
-    bob.stores_keys = False
-    keyless, r = await alice.start("Keyless", bob)
-    await bob.reads("Keyless")
-    k = (await bob.topic(keyless, "keep='yes'"))[0]
-    assert [(m.tag, m.get("group-id"), m.get("epoch")) for m in k] == [(T + "missing-key", r.gid, "1")]
-    bob.stores_keys = True
-    await bob.store_key(keyless, None, r.gid, 1, bob.keys[r.gid, 1])
-    assert len((await bob.topic(keyless, "keep='yes'"))[0]) == 0
-    await bob.topic(keyless, "keep='no'")
-    await says(alice, topic, "Four", (alice, bob), bob)
-    s = (await bob.iq("get", f"<storage xmlns='{N}'/>"))[0]
-    assert int(s.get("backup-used")) > used and s.get("backup-limit") == "60000"
-    await bob.fetch()
-    await asyncio.sleep(2.2)
-    await bob.run_tasks("b.test")
-    phone = await who("bob", "b.test", "new-phone").setup(False)
-    await phone.fetch()
-    everything = [*phone.threads[topic, None], *phone.entries.get((topic, None), [])]
-    assert sorted(r.text for r in everything) == ["Four", "One", "Three", "Two"]
-    assert [t.get("keep") for t in phone.items if t.tag == T + "topic" and t.get("jid") == topic] == ["yes"]
-
-    # What doesn't fit any more
-    await says(alice, topic, "x" * 50000, (alice, bob), bob, url=True)
-    await bob.fetch()
-    assert [t.get("keep") for t in bob.items if t.tag == T + "topic"][-1] == "partial"
-    e = await bob.fails("resource-constraint", "set", f"<topic xmlns='{N}' jid='{topic}' keep='yes'/>", app="backup-full")
-    f = e.element.find(T + "backup-full")
-    assert f.get("limit") == "60000" and int(f.get("needed")) > 50000 and 0 < int(f.get("used")) < 20000
-    await says(alice, topic, "Small", (alice, bob), bob)
-    await bob.fetch()
-    await asyncio.sleep(2.2)
-    await bob.run_tasks("b.test")
-    phone = await who("bob", "b.test", "newer-phone").setup(False)
-    texts = [r.text for r in await phone.fetch()]
-    assert "Small" in texts and "One" in texts and "x" * 50000 not in texts
-    # Without a backup, the usual time applies again
-    await bob.topic(topic, "keep='no'")
-    assert (await bob.iq("get", f"<storage xmlns='{N}'/>"))[0].get("backup-used") == "0"
-    await bob.fetch()
-    await bob.run_tasks("b.test")
-    assert not await (await who("bob", "b.test", "last-phone").setup(False)).fetch()
-
-
-async def test_settings(who, _):
+async def test_late_mailbox(who, _):
+    """The server holds a letter until the devices have it (sections 9.2 and 9.3)"""
     alice, bob = await people(who, "a.test", "b.test")
     laptop = await who("bob", "b.test", "laptop").setup(False)
-    topic, first = await alice.start("One", bob)
+    await laptop.fetch()  # From now on, the server waits for it, too
+
+    async def box(client, after=None, attr=""):
+        a = f" after='{after}'" if after is not None else ""
+        b = (await client.iq("get", f"<mailbox xmlns='{N}'{a}{attr}/>"))[0]
+        return [Record(e).id for e in b if e.tag == T + "entry"], b.get("gap")
+
+    unnamed = who("bob", "b.test", "unnamed")
+    await unnamed.connect()
+    await unnamed.fails("not-allowed", "get", f"<mailbox xmlns='{N}'/>")
+
+    topic, one = await alice.start("One", bob)
     await bob.reads("One")
-    await bob.topic(topic, "muted='true'")
-    await bob.topic(topic, "accepted='true'", f"<read entry='{first.id}'/>")
-    await laptop.wait(lambda m: m.find(T + "new") is not None, "announcement")
+    await confirm(bob)
+    assert await box(bob) == ([one.id], None), "the laptop doesn't have it yet"
+    # A device that is linked later can have it, but isn't waited for
+    await asyncio.sleep(1.1)  # times are whole seconds
+    tablet = await who("bob", "b.test", "tablet").setup(False)
+    assert [r.text for r in await tablet.fetch()] == ["One"]
+    await laptop.reads("One")
+    await confirm(laptop)
+    assert await box(bob) == ([], None), "all devices have it"
+    assert (await box(bob, 0))[1] == "true" and (await box(bob, 999999))[1] == "true"
+    assert (await box(bob, bob.cursor))[1] is None
+    late = await who("bob", "b.test", "late").setup(False)
+    assert not await late.fetch()
+
+    # A device that is removed isn't waited for
+    for x in (tablet, late):
+        await bob.iq("set", f"<remove-device xmlns='{M}' device='{x.id}'/>")
+    two = await says(alice, topic, "Two", (alice, bob), bob)
+    await confirm(bob)
+    assert (await box(bob))[0] == [two.id]
+    await bob.iq("set", f"<remove-device xmlns='{M}' device='{laptop.id}'/>")
+    await asyncio.sleep(0.3)
+    await confirm(bob)
+    assert (await box(bob))[0] == []
+
+    # What no device has is kept beyond the time, what one of them has isn't
+    other = await who("bob", "b.test", "other").setup(False)
+    await other.fetch()
+    three = await says(alice, topic, "Three", (alice, bob))
+    await asyncio.sleep(2.2)
+    await bob.run_tasks("b.test")
+    assert (await box(bob))[0] == [three.id], "letters that no device has are kept"
+    await bob.fetch(), await confirm(bob)
+    assert (await box(bob))[0] == [three.id]
+    await bob.run_tasks("b.test")
+    assert await box(bob) == ([], None)
+    assert (await box(other, other.cursor))[1] == "true"
+
+
+async def test_reset_confirmations(who, _):
+    """After a new identity key, confirmations by the earlier devices no longer count (section 9.3)"""
+    alice, bob = await people(who, "a.test", "b.test")
+    laptop = await who("bob", "b.test", "laptop").setup(False)
     await laptop.fetch()
-    t = [i for i in laptop.items if i.tag == T + "topic"]
-    assert len(t) == 1 and t[0].attrib == {"jid": topic, "muted": "true", "accepted": "true"} and t[0][0].get("entry") == first.id
-    await bob.fails("bad-request", "set", f"<topic xmlns='{N}' jid='{topic}' keep='partial'/>")
-    await bob.fails("bad-request", "set", f"<topic xmlns='{N}' jid='{topic}' muted='perhaps'/>")
+    topic, one = await alice.start("One", bob)
+    await bob.reads("One")
+    await confirm(bob)
+    new = await who("bob", "b.test", "new").setup(False, reset=True)  # removes the others
+    await asyncio.sleep(0.3)
+    await new.fetch()
+    b = (await new.iq("get", f"<mailbox xmlns='{N}'/>"))[0]
+    assert [Record(e).id for e in b] == [one.id], "deleted although only an earlier device had it"
+
+
+async def test_missing(who, _):
+    """A letter that is deleted before a device that was there for it has it (section 9.5)"""
+    alice, bob = await people(who, "a.test", "b.test")
+    topic, one = await alice.start("One", bob)
+    await asyncio.sleep(1.1)  # times are whole seconds
+    laptop = await who("bob", "b.test", "laptop").setup(False)
+    await laptop.iq("set", f"<remove-device xmlns='{M}' device='{bob.id}'/>")
+    await asyncio.sleep(0.3)
+    await laptop.until(lambda r: r.id == one.id)
+    await confirm(laptop)
+    await positions_of(alice, bob, lambda p: p.get("undelivered") == one.id)
 
 
 async def test_pages(who, _):
     alice, bob = await people(who, "a.test", "b.test")
+    laptop = await who("bob", "b.test", "laptop").setup(False)  # keeps the letters waiting while the phone pages
     topic, _ = await alice.start("0", bob)
     for i in range(1, 8):
         await alice.post(topic, str(i), bare(alice, bob))
-    await bob.reads("7")
+    await asyncio.sleep(1)  # nothing is fetched before, as confirmed letters are deleted
     cursor, texts = "", []
     while True:
         b = (await bob.iq("get", f"<mailbox xmlns='{N}'{cursor} max='3'/>"))[0]
@@ -963,9 +865,10 @@ async def test_pages(who, _):
             break
         assert len(b) == 3
     assert len(texts) == 8
-    h = await bob.history(topic, "max='5'")
+    await laptop.reads("7")
+    h = await laptop.history(topic, "max='5'")
     assert [x.text for x in h] == list("76543")
-    assert [x.text for x in await bob.history(topic, f"before='{h[-1].id}'")] == list("210")
+    assert [x.text for x in await laptop.history(topic, f"before='{h[-1].id}'")] == list("210")
 
 
 async def test_strangers(who, _):
@@ -979,11 +882,31 @@ async def test_strangers(who, _):
     # In a topic of somebody else, their letters arrive, because a departure could go unnoticed otherwise
     topic, _ = await alice.start("Party", bob, carol)
     await says(carol, topic, "I come", (alice, bob, carol), bob)
-    # Strangers can start only so many topics in a day
-    for i in range(13):
-        await alice.start(f"Card {i}", dave)
-    r = await alice.until(lambda r: r.change == "left" and r.under != topic)
-    assert r.author is None and r.members == [alice.bare]
+
+    async def accepted(author, name, **where):
+        """Starts a topic with Dave, and says whether his server took it"""
+        other, _ = await author.start(name, dave, **where)
+        for _ in range(60):
+            await dave.fetch(), await author.fetch()
+            if (other, None) in dave.threads:
+                return True
+            if any(r.change == "left" for r in author.threads.get((other, None), [])):
+                return False
+            await asyncio.sleep(0.2)
+        raise AssertionError("neither taken nor refused")
+
+    # Strangers can start only so many topics in a day: one of them (8), a server (10), all together (12)
+    for i in range(8):
+        assert await accepted(alice, f"Card {i}")
+    assert not await accepted(alice, "Card 8")
+    other = await who("carol", "a.test", "laptop").setup(False)
+    other.threads.clear()
+    assert await accepted(carol, "A") and await accepted(carol, "B")
+    assert not await accepted(carol, "C")
+    frank = await who("frank", "b.test").setup()
+    b = dict(service="mail.b.test")
+    assert await accepted(frank, "D", **b) and await accepted(frank, "E", **b)
+    assert not await accepted(frank, "F", **b)
 
 
 # Losing access
@@ -992,7 +915,7 @@ async def test_access_lost(who, _):
     alice, bob, carol, dave = await people(who, "a.test", "b.test", "c.test", "b.test")
     topic, _ = await alice.start("Hello", bob, dave)
     await says(bob, topic, "Hi", (alice, bob, dave), alice, dave)
-    await says(dave, topic, "Hey", (alice, bob, dave), alice, bob)
+    await says(dave, topic, "Hey", (alice, bob, dave), alice)  # Bob doesn't fetch, so the letters stay
     await bob.fails("service-unavailable", "get", f"<correspondents xmlns='{N}'/>")
     # Both letters are still in Bob's mailbox, but Alice has blocked nobody and Bob has blocked Dave
     await bob.iq("set", f"<block xmlns='urn:xmpp:blocking'><item jid='{dave.bare}'/></block>")
@@ -1027,7 +950,6 @@ async def test_account(who, _):
     """Mail can be turned on and off"""
     alice, = await people(who, "a.test")
     bob = await who("bob", "b.test").setup(mail=False)
-    bob.stores_keys = False  # it has no mail key
     ask = f"<account xmlns='{N}'/>"
     info = "<query xmlns='http://jabber.org/protocol/disco#info'/>"
     enabled = lambda el: el[0].get("enabled")
@@ -1051,15 +973,6 @@ async def test_push(who, _):
     pushed = lambda: service.wait(lambda m: m.tag.endswith("}iq") and m.find("{http://jabber.org/protocol/pubsub}pubsub") is not None, "push notification", 5)
     topic, _ = await alice.start("Hello", bob)
     await pushed()
-    laptop = await who("bob", "a.test", "laptop").setup(False)
-    await laptop.topic(topic, "muted='true'")
-    await alice.post(topic, "Muted", bare(alice, bob))
-    await laptop.reads("Muted")
-    try:
-        await pushed()
-    except AssertionError:
-        return
-    raise AssertionError("pushed for a muted topic")
 
 
 async def test_late_deleted_account(who, servers):
@@ -1077,7 +990,7 @@ async def test_late_deleted_account(who, servers):
     r = await alice.until(lambda r: r.change == "left")
     assert r.author is None and r.members == [alice.bare]
     await become_unknown(topic, alice)
-    assert len(files("a.test")) == 1
+    assert len(files("a.test")) <= 1
     await alice.fetch(), await alice.fetch()
     await alice.run_tasks("a.test")
     assert not files("a.test")

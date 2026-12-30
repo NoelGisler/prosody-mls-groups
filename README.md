@@ -12,6 +12,9 @@ A space has members, roles and rules, and one or more channels. Open channels ar
 | `mod_calls` | user host, optional | audio and video calls between two accounts, needs a LiveKit server on one of the two sides |
 | `mod_recovery_code` | user host, optional | list of the key backups of an account and their recovery code |
 | `mod_group_calls` | component, optional | audio and video calls in channels, needs a LiveKit server |
+| `mod_contact_permissions` | user host, optional | the list of what each contact may do, online status, refusing strangers (*Contact Permissions* 0.0.5) |
+| `mod_profiles` | user host, optional | encrypted picture and bio (*Encrypted Profiles* 0.0.5), needs `mod_contact_permissions` |
+| `mod_device_sync` | upload component, optional | lets a device delete a file that was only for it (*Encrypted Device Sync* 0.0.8) |
 | `xmpp_mls.so` | loaded by the modules | lets Prosody call OpenMLS |
 
 `mod_group_service` also uses a file from `mod_mls`, and `mod_group_calls` one from `mod_calls`, so keep all folders in the module path even on a server that only hosts groups.
@@ -21,6 +24,22 @@ A space has members, roles and rules, and one or more channels. Open channels ar
 Some changes from later versions are already in, among them encrypted names and pictures, the message cache and *Server Delivery Receipts* (`urn:xmpp:server-receipts:0`, 0.0.11), see [SPEC-NOTES.md](SPEC-NOTES.md). Clients have to support these too: readable names are now rejected. **The server now deletes a message from a user's archive once all of their devices have confirmed it** (for accounts with MLS devices). **When you update, the server deletes the stored backups of identity keys** (`<recovery/>`) and the names of devices, as newer versions of *MLS End-to-End Encryption* demand. This can't be undone.
 
 Clients have to follow the same versions of these documents. This is a first version, tested only with a test client. Try it on a test server before a real one, and see "Not tested" and "Not implemented" below.
+
+## Contact Permissions, profiles and deleting files
+
+Add `contact_permissions` and `profiles` to the modules of the user host (with Docker, to `PROSODY_ENABLE_MODULES`). Both need clients that support them.
+
+- As long as an account has no list, the server goes by its roster as before. From the first change a client makes, the list counts for calls, KeyPackage claims, receipts and space invitations, and the roster no longer does. The server never adds contacts to the list itself.
+- Nothing in the list applies to mail.
+
+For deleting files, load `device_sync` on the component of `http_file_share`, with Docker in a file of its own in `/etc/prosody/conf.d/`:
+
+```lua
+Component "upload.example.org" "http_file_share"
+    modules_enabled = { "device_sync" }
+```
+
+It doesn't work with `http_file_share_base_url`, where another server stores the files. If somebody requests a deleted file, `mod_http_file_share` logs an error that it can't open it, which is harmless.
 
 ## Moving from the version without spaces
 
@@ -61,7 +80,7 @@ services:
 
 Needs Prosody 0.12 or 13 and `mod_mam`. SQL storage is advisable, because Prosody's internal storage keeps at most 10,000 archived items per account, space or private channel.
 
-1. Copy the folders `mod_mls`, `mod_account_groups` and `mod_group_service` in `modules/` to a directory such as `/etc/prosody/modules`.
+1. Copy the folders `mod_mls`, `mod_account_groups` and `mod_group_service` in `modules/`, and those of the optional modules you want, to a directory such as `/etc/prosody/modules`.
 2. Build `xmpp_mls.so` as described below, and copy it to a directory such as `/usr/local/lib/prosody/`. `prosodyctl about` shows which Lua version Prosody uses. When you update, always replace the modules and the library together.
 3. Extend the configuration:
 
@@ -215,11 +234,11 @@ The scenario `calls_media` sends real audio through LiveKit. It needs the Python
 
 `--push` adds the scenario for push notifications, which needs Prosody 13. `--prosody 'command'` selects another Prosody and `--storage internal` the other storage. Give names to run single scenarios.
 
-Results on x86 with this version (37 scenarios, of which only `calls_media` needs LiveKit and `direct_calls_push` Prosody 13):
+Results on x86 with this version (44 scenarios, of which only `calls_media` needs LiveKit and `direct_calls_push` Prosody 13):
 
-- Prosody 13.0 (build 111, from the official Docker image) with SQLite: all 37, with LiveKit 1.14.1
-- Prosody 13.0 with internal storage and nearly all MLS objects sent over HTTP (`mls_inline_limit = 200`): the 36 without LiveKit
-- Prosody 0.12.4 with SQLite: the 35 without LiveKit and push
+- Prosody 0.12.4 with SQLite: the 42 without LiveKit and push
+- Prosody 0.12.4 with internal storage: the same 42
+- Prosody 13, LiveKit and the Docker image were not tried with this version
 
 The whole image, as our `Dockerfile` builds it, was last tried with the version before spaces, and 64-bit ARM with the one for MLS 0.0.5.
 

@@ -1,6 +1,6 @@
 # Mail Topics for Prosody
 
-Server side of the draft XEP *Mail Topics* (`urn:xmpp:mail-topics:1`, 0.0.12, with some later changes, including the delivery reports of 0.0.29, see [SPEC-NOTES.md](SPEC-NOTES.md)): formatted, end-to-end encrypted letters that belong to a topic. The letters are encrypted with MLS. The server signs the record of each letter with its time of receipt, so that members can later prove what was written. It can't read any of it.
+Server side of the draft XEP *Mail Topics* (`urn:xmpp:mail-topics:1`, 0.0.29, see [SPEC-NOTES.md](SPEC-NOTES.md)): formatted, end-to-end encrypted letters that belong to a topic. The letters are encrypted with MLS. The server signs the record of each letter with its time of receipt, so that members can later prove what was written. It can't read any of it.
 
 > **Not reviewed by a cryptographer.** The algorithms come from MLS (RFC 9420) and other published standards, and established libraries carry them out. How the draft combines them has not been checked by an expert. Don't rely on it for anything confidential before that has happened.
 
@@ -8,7 +8,7 @@ This is a first version, tested only with a test client. The draft may still cha
 
 | Module | Where it is loaded | What it does |
 |---|---|---|
-| `mod_mail_accounts` | user host | mailbox, wrapped keys, topic settings, blocking, archive of whole topics, notice about lost access |
+| `mod_mail_accounts` | user host | mailbox, delivery reports, blocking and leaving, notice about lost access |
 | `mod_mail_service` | component | hosts topics: puts letters in order, signs the history, passes letters on, decides which devices are in the MLS groups (`mail_groups.lib.lua`) |
 
 **Mail needs `mod_mls`** on every user host, as it uses the devices and KeyPackages that are set up for chat. `mod_mail_accounts` loads it by itself. The mail service uses `mls_ds.lib.lua` from `mod_mls` and the library `xmpp_mls.so`, so keep the folders `mod_mls`, `mod_mail_accounts` and `mod_mail_service` in the module path together. Take all modules and the library from the same branch.
@@ -20,6 +20,15 @@ The branch `mail-topics` contains the version before MLS (`urn:xmpp:mail-topics:
 - Clients need the new version too.
 - Old topics and letters are not shown any more. Their data stays in Prosody's storage, in the stores `mail_…`. This version uses `mail1_…`.
 - `xmpp_mail.so`, `mod_mail_directory` and *Mail History* are gone. Remove `mail_native_library`, `mail_service_history` and a component with `mail_directory` from your configuration. Mail History has to be adapted to the new records first.
+
+## Updating from the version that kept mail
+
+**Clients must be updated with the server.**
+
+- The server now deletes a letter once all devices of the account have it, and after 60 days at the latest (it was 30, with no deletion before). Older letters come from the user's other devices. *Mail Archive*, which would keep them at a server, is not implemented.
+- A client has to name its device before it asks for the mailbox.
+- The mail key, topic keys, private data, topic settings and kept topics can't be written any more. Nothing that is stored is deleted: letters of kept topics stay in the mailbox, and the mail key, topic keys and private data can still be read.
+- `mail_backup_limit`, `mail_max_private_size` and `mail_max_topic_keys` no longer do anything.
 
 ## Run with Docker
 
@@ -76,7 +85,7 @@ Defaults are in brackets.
 
 **`mod_mail_service`:** `mail_service_restrict_creation` (`"local"`: users of this Prosody and of the domains above the service, and `admins`; `true`: only `admins`; `false`: anyone), `mail_service_retention_days` (180 after the last letter), `mail_service_delivery_days` (30), `mail_service_max_letter` (1 MiB), `mail_service_max_file` (25 MiB), `mail_service_max_files` (50 per letter), `mail_service_max_members` (200), `mail_service_letters_per_minute` (60), `mail_service_topics_per_hour` (200), `mail_service_deliver_timeout` (180 s), `mail_service_prepare_timeout` (5 s; how long an author waits for the other servers), `mail_service_group_days` (90; a topic without letters for so long gets a new MLS group with the next one), `mail_service_ended_group_days` (7; the same for ended topics), `mail_service_signing_key_days` (0; after so many days there is a new signing key and the secret part of the old one is destroyed, 0 for never), `mail_service_preparations` (5000 topics whose preparation is kept in memory), `mail_service_cache_size` (500), `mail_service_startup_delay` (10 s).
 
-**`mod_mail_accounts`:** `mail_retention_days` (30), `mail_unfetched` (`"keep"`: mail that no device has fetched is not deleted; or `"delete"`), `mail_backup_limit` (500 MiB per account for topics that the user wants to keep), `mail_max_letter` (4 MiB), `mail_max_file` (100 MiB), `mail_max_private_size` (1 MiB), `mail_max_topic_keys` (100000 per account), `mail_stranger_topics_per_day` (30), `mail_invitations_per_hour` (60 by one author, and for one topic), `mail_cache_size` (200), `mail_startup_delay` (10 s).
+**`mod_mail_accounts`:** `mail_retention_days` (60; at least 30), `mail_unfetched` (`"keep"`: mail that no device has fetched is not deleted; or `"delete"`), `mail_storage_limit` (0, no limit; with `"keep"`, bytes that may wait for one account before new letters are turned away for now), `mail_max_letter` (4 MiB), `mail_max_file` (100 MiB), `mail_stranger_topics_per_day` (30), `mail_stranger_topics_per_author` (10), `mail_stranger_topics_per_server` (20), `mail_invitations_per_hour` (60 by one author, and for one topic), `mail_cache_size` (200), `mail_startup_delay` (10 s).
 
 ## Cryptography
 
@@ -104,11 +113,11 @@ python3 mail_run.py --native ../../xmpp_mls.so
 
 `--push` adds the scenario for push notifications, which needs Prosody 13. `--prosody 'command'`, `--storage internal` and names of scenarios work as in the other tests.
 
-Results on x86 with this version (29 scenarios, of which only `push` needs Prosody 13):
+Results on x86 with this version (31 scenarios, of which only `push` needs Prosody 13):
 
-- Prosody 0.12.4 with SQLite: the 28 without push
-- Prosody 0.12.4 with internal storage and nearly everything sent over HTTP (`mail_inline_limit = 200`, `mls_inline_limit = 200`): the 28 without push
-- Prosody 13 from the official image with SQLite, and with internal storage and nearly everything over HTTP: all 29
+- Prosody 0.12.4 with SQLite: the 30 without push
+- Prosody 0.12.4 with internal storage and nearly everything sent over HTTP (`mail_inline_limit = 200`, `mls_inline_limit = 200`): the 30 without push
+- Prosody 13 and the Docker image were not tried with this version
 - The chat, group and call scenarios are in the [README](README.md#tests)
 
 The test client was written together with the modules from the same reading of the draft. A misreading would therefore be in both, so the first independent client is the real test.
@@ -122,8 +131,8 @@ The test client was written together with the modules from the same reading of t
 
 ### Not implemented
 
-- asking for the password again before the mail key is replaced
-- *Account Recovery Code* (`urn:xmpp:recovery-code:0`) has no server part here. The backup of the mail key is stored, whatever protects it.
+- *Mail Archive*
+- asking the user to log in again before the notice about lost access
 - push notifications with the community module `mod_cloud_notify` for Prosody 0.12
 - a limit on topics from strangers that holds against a hostile mail service. The own server counts topics, but has to believe the service about who wrote.
 - importing or exporting mail, and any connection to Internet e-mail

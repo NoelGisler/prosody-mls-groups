@@ -1,6 +1,6 @@
 -- Mail Topics (urn:xmpp:mail-topics:1), the user's own server
 --
--- Keeps the wrapped keys, the mailbox, the settings and the backup of its users, leaves topics
+-- Holds letters until the devices of its users have them, reports their delivery, leaves topics
 -- for them, and tells the authors of waiting letters if one of them has lost all access.
 -- Load it on a VirtualHost. It needs mod_mls there, which knows the user's devices. The topics are hosted by mod_mail_service, here or elsewhere.
 
@@ -27,31 +27,35 @@ local xmlns_mls = "urn:xmpp:mls:0";
 module:depends("mls");
 mail.serve_blobs("/mail");
 
-local retention_days = module:get_option_number("mail_retention_days", 30);
+local retention_days = module:get_option_number("mail_retention_days", 60);
 local unfetched = module:get_option_string("mail_unfetched", "keep"); -- or "delete"
-local backup_limit = module:get_option_number("mail_backup_limit", 500 * 1024 * 1024);
+-- What one account may have waiting, 0 for no limit. Only with mail_unfetched = "keep".
+local storage_limit = module:get_option_number("mail_storage_limit", 0);
 local max_letter = module:get_option_number("mail_max_letter", 4 * 1024 * 1024);
 local max_file = module:get_option_number("mail_max_file", 100 * 1024 * 1024);
-local max_private = module:get_option_number("mail_max_private_size", 1024 * 1024);
-local stranger_topics_per_day = module:get_option_number("mail_stranger_topics_per_day", 30);
+local stranger_topics_per_day = module:get_option_number("mail_stranger_topics_per_day", 30); -- all strangers together
+local topics_per_author = module:get_option_number("mail_stranger_topics_per_author", 10);
+local topics_per_server = module:get_option_number("mail_stranger_topics_per_server", 20);
 local invitations_per_hour = module:get_option_number("mail_invitations_per_hour", 60); -- by one author, or for one topic
-local max_topic_keys = module:get_option_number("mail_max_topic_keys", 100000);
-local delivery_days = 30; -- a letter can take so long after its key
 local repeat_days = 35; -- how long departures and notices are repeated, at least 30 days
 local max_page, max_page_bytes, max_page_keys = 100, 400000, 500;
 
 if unfetched ~= "keep" and unfetched ~= "delete" then error("mail_unfetched has to be \"keep\" or \"delete\""); end
+if retention_days < 30 then module:log("warn", "mail_retention_days is shorter than the 30 days that the draft requires"); end
 
+-- Earlier versions also kept the mail key, topic keys, private data, settings and kept topics of their
+-- users. None of this can be written any more. It stays until the account is deleted, and the keys and
+-- private data can still be read, as some of it may exist nowhere else.
 local key_store = module:open_store("mail1_keys"); -- { id, backup }
 local topic_key_store = module:open_store("mail1_topic_keys"); -- by user: { ["group-id epoch"] = { topic, side, id (of the mail key), key, n (order of storing), time } }
-local topic_key_map = module:open_store("mail1_topic_keys", "map");
 local private_store = module:open_store("mail1_private"); -- { version, data }
-local meta_store = module:open_store("mail1_mailbox"); -- { cursor (the last one), fetched, purged (the last one that was deleted) }
+-- cursor (the last one), purged (the last one that was deleted), fetched (the last one that some device
+-- has confirmed), devices = { [ID] = the last cursor it has confirmed }, reset (of the identity key)
+local meta_store = module:open_store("mail1_mailbox");
 local index_store = module:open_store("mail1_index"); -- by user: { [cursor] = what is described below }
 local index_map = module:open_store("mail1_index", "map");
 local item_store = module:open_store("mail1_items"); -- by "user/hash of the topic/ID of the entry"
-local settings_store = module:open_store("mail1_settings"); -- by user: { [topic] = { muted, accepted, keep, read = { [side or "main"] = ID } } }
-local settings_map = module:open_store("mail1_settings", "map");
+local settings_store = module:open_store("mail1_settings"); -- of earlier versions
 local member_store = module:open_store("mail1_member"); -- by user: { [topic] = time of the record since which we know it }
 local member_map = module:open_store("mail1_member", "map");
 local left_store = module:open_store("mail1_left"); -- by user: { [topic] = { time, block, pending, told } }
@@ -129,69 +133,14 @@ end
 
 -- The mail key (section 6) ------------------------------------------------------------------
 
-local note_private, forget_all_keys; -- defined below
-
-local function get_mail_key(_, username)
-	local data = read(key_store, username);
-	if not data then return elem("mail-key"); end
-	return elem("mail-key", { id = data.id }):text(data.backup);
-end
-
--- For mod_recovery_code
-module:hook("recovery-backups", function (event)
-	local data = read(key_store, event.username);
-	event.backups[xmlns_mail] = data and data.backup or false;
-end);
-
-local function set_mail_key(el, username, origin)
-	local id, backup, replace = el.attr.id, mail.decode(el:get_text()), el.attr.replace;
-	if not mail.is_id(id) then error(bad("Invalid 'id'")); end
-	-- Nonce, tag, and ID and key once or twice. Longer ones leave room for other ways to encrypt it.
-	if not backup or #backup < 76 or #backup > 1024 then error(bad("Invalid backup of the key")); end
-	if replace and replace ~= "stolen" and replace ~= "lost" then error(bad("Invalid 'replace'")); end
-	local data = read(key_store, username);
-	local changed = data ~= nil and data.id ~= id;
-	if changed and (not replace or replace == "stolen" and el.attr.previous ~= data.id) then
-		error(mkerr("cancel", "conflict", nil, "The account has another mail key"));
-	end
-	must("the mail key of "..username, key_store:set(username, { id = id, backup = base64.encode(backup) }));
-	module:fire_event("recovery-backup-changed", { username = username, origin = origin });
-	if changed then
-		module:log("info", "%s has a new mail key (%s)", username, replace);
-		tell_sessions(username, elem("mail-key", { id = id }), origin);
-		if replace == "lost" then
-			forget_all_keys(username);
-		end
-	end
-	return true;
-end
-
-local function get_private(_, username)
-	local data = read(private_store, username);
-	if not data then return elem("private"); end
-	return elem("private", { version = int(data.version) }):text(data.data);
-end
-
-local function set_private(el, username)
-	local raw = mail.decode(el:get_text());
-	local version = tonumber(el.attr.version);
-	if not raw or not version or version % 1 ~= 0 then error(bad("Version or content is missing")); end
-	if #raw > max_private then error(mkerr("modify", "policy-violation", nil, "Too large")); end
-	local data = read(private_store, username);
-	if version ~= (data and data.version or 0) + 1 then error(mkerr("cancel", "conflict", nil, "Another version is stored")); end
-	must("the private data of "..username, private_store:set(username, { version = version, data = base64.encode(raw) }));
-	note_private(username);
-	return true;
-end
-
 -- The mailbox (section 9.2) -------------------------------------------------------------
 --
 -- The index has a description for each cursor:
---   kind = "entry": topic, id, time, size, side, prev, first (nothing before it is missing), key (name of
---                   the topic key of its letter), missing (it has no letter), backup (it is kept)
---   kind = "topic": topic (its settings, always the current ones)
---   kind = "private": the version of the private data, always the current one
+--   kind = "entry": topic, id, time, size, side, prev, first, key (name of the topic key of its letter, only
+--                   of earlier versions), missing (it has no letter), fleeting (deleted once all devices
+--                   have it), backup (kept by an earlier version, never deleted)
 --   kind = "lost":  account, stamp, time
+-- Entries of the kinds "topic" and "private" are from earlier versions and are not given out.
 
 local boxes = setmetatable({}, { __mode = "v" }); -- one object for each user
 local recent = cache.new(module:get_option_number("mail_cache_size", 200));
@@ -210,12 +159,14 @@ local function item_key(username, topic, id)
 	return username.."/"..hashes.sha1(topic, true):sub(1, 20).."/"..mail.to_hex(id);
 end
 
+-- What an item counts towards mail_storage_limit
+local function waiting_size(item) return item.kind == "entry" and not item.backup and item.size or 0; end
+
 local function get_box(username)
 	local box = boxes[username];
 	if not box then
 		local meta = read(meta_store, username) or {};
-		box = { username = username, cursor = meta.cursor or 0, fetched = meta.fetched or 0, purged = meta.purged or 0, items = {}, by_name = {}, list = {}, used = 0, epochs = {}, keys = read(topic_key_store, username) or {}, last_key = 0, key_count = 0 };
-		for _, key in pairs(box.keys) do box.last_key, box.key_count = math.max(box.last_key, key.n), box.key_count + 1; end
+		box = { username = username, cursor = meta.cursor or 0, fetched = meta.fetched or 0, purged = meta.purged or 0, devices = meta.devices or {}, reset = meta.reset, items = {}, by_name = {}, list = {}, used = 0, epochs = {}, keys = read(topic_key_store, username) or {} };
 		for key, item in pairs(read(index_store, username) or {}) do
 			local cursor = tonumber(key);
 			box.items[cursor] = item;
@@ -223,7 +174,7 @@ local function get_box(username)
 			box.cursor = math.max(box.cursor, cursor);
 			local name = name_of_item(item);
 			if name then box.by_name[name] = cursor; end
-			if item.backup then box.used = box.used + item.size; end
+			box.used = box.used + waiting_size(item);
 			if item.key then box.epochs[item.key] = (box.epochs[item.key] or 0) + 1; end
 		end
 		table.sort(box.list);
@@ -234,7 +185,7 @@ local function get_box(username)
 end
 
 local function save_meta(box)
-	must("the mailbox of "..box.username, meta_store:set(box.username, { cursor = box.cursor, fetched = box.fetched, purged = box.purged }));
+	must("the mailbox of "..box.username, meta_store:set(box.username, { cursor = box.cursor, fetched = box.fetched, purged = box.purged, devices = box.devices, reset = box.reset }));
 end
 
 local function save_item(box, cursor)
@@ -248,7 +199,7 @@ local function unlist(box, cursor)
 	box.items[cursor] = nil;
 	local name = name_of_item(item);
 	if name then box.by_name[name] = nil; end
-	if item.backup then box.used = box.used - item.size; end
+	box.used = box.used - waiting_size(item);
 	if item.key then box.epochs[item.key] = box.epochs[item.key] > 1 and box.epochs[item.key] - 1 or nil; end
 	for i, c in ipairs(box.list) do
 		if c == cursor then table.remove(box.list, i); break; end
@@ -267,7 +218,7 @@ local function add(box, item)
 	if old then unlist(box, old); end
 	box.list[#box.list+1] = cursor;
 	if name then box.by_name[name] = cursor; end
-	if item.backup then box.used = box.used + item.size; end
+	box.used = box.used + waiting_size(item);
 	return cursor;
 end
 
@@ -286,69 +237,26 @@ local function announce(username, box, quiet)
 	if next(services) then module:fire_event("cloud-notify-ping", { user = username, push_services = services }); end
 end
 
--- After a change of the private data, so that the user's other devices learn of it
-function note_private(username)
-	local box = get_box(username);
-	add(box, { kind = "private" });
-	announce(username, box, true);
-end
+-- What earlier versions have stored (read only) ------------------------------------------------
 
--- Stored topic keys (section 6.4) ------------------------------------------------------------
+-- The answer of a server that doesn't know the request
+local function not_kept() return mkerr("cancel", "service-unavailable"); end
 
-local function drop_key(box, name)
-	if not box.keys[name] then return; end
-	topic_key_map:set(box.username, name, nil);
-	box.keys[name], box.key_count = nil, box.key_count - 1;
-end
-
--- Everything that only the lost mail key could open
-function forget_all_keys(username)
-	local box = get_box(username);
-	must("the topic keys of "..username, topic_key_store:set(username, nil));
-	box.keys, box.key_count = {}, 0;
-	must("the private data of "..username, private_store:set(username, nil));
-	if box.by_name.private then unlist(box, box.by_name.private); end
-end
-
--- Reads a <topic-key/>. 'topic', 'side' and 'mail_key' are used where it doesn't have them itself.
-local function parse_topic_key(el, topic, side, mail_key)
-	local gid, epoch, key = mail.canonical(el.attr["group-id"]), tonumber(el.attr.epoch), mail.decode(el:get_text());
-	topic, side, mail_key = el.attr.topic or topic, el.attr.side or side, el.attr["mail-key"] or mail_key;
-	if not topic or not mail.is_account(topic) or side and not mail.is_side(side) or not gid or #gid > 344 or not epoch or epoch % 1 ~= 0
-	or epoch < 0 or not key or #key ~= 40 or not mail.is_id(mail_key) then
-		error(bad("Invalid <topic-key/>"));
-	end
-	return key_name(gid, epoch), { topic = topic, side = side, id = mail_key, key = base64.encode(key) }, mail.bool(el.attr.replace);
-end
-
-local function set_topic_key(box, name, key, replace)
-	local known = box.keys[name];
-	-- All devices derive the same key
-	if known and known.id == key.id and not replace then return; end
-	if not known and box.key_count >= max_topic_keys then error(mkerr("wait", "resource-constraint", nil, "Too many topic keys")); end
-	key.n, key.time = box.last_key + 1, now();
-	must("a topic key of "..box.username, topic_key_map:set(box.username, name, key));
-	box.last_key = key.n;
-	if not known then box.key_count = box.key_count + 1; end
-	box.keys[name] = key;
-end
-
-local function check_mail_key(username, id)
+local function get_mail_key(_, username)
 	local data = read(key_store, username);
-	if not data or data.id ~= id then error(mkerr("cancel", "conflict", nil, "This is not the current mail key")); end
+	if not data then error(not_kept()); end
+	return elem("mail-key", { id = data.id }):text(data.backup);
 end
 
-local function set_topic_keys(el, username)
-	local list = {};
-	for i, key_el in ipairs(each(el, "topic-key")) do
-		local name, key, replace = parse_topic_key(key_el, nil, el.attr.side, el.attr["mail-key"]);
-		check_mail_key(username, key.id);
-		list[i] = { name, key, replace };
-	end
-	if not list[1] or #list > 1000 then error(bad("Between 1 and 1000 keys")); end
-	local box = get_box(username);
-	for _, item in ipairs(list) do set_topic_key(box, item[1], item[2], item[3]); end
-	return true;
+-- For mod_recovery_code: mail has nothing to back up with the code any more
+module:hook("recovery-backups", function (event)
+	event.backups[xmlns_mail] = false;
+end);
+
+local function get_private(_, username)
+	local data = read(private_store, username);
+	if not data then error(not_kept()); end
+	return elem("private", { version = int(data.version) }):text(data.data);
 end
 
 local function topic_key_element(name, key)
@@ -357,6 +265,7 @@ local function topic_key_element(name, key)
 end
 
 local function get_topic_keys(el, username)
+	if not read(key_store, username) then error(not_kept()); end
 	local box = get_box(username);
 	local after = tonumber(el.attr.after) or 0;
 	local max = math.min(tonumber(el.attr.max) or max_page_keys, max_page_keys);
@@ -377,23 +286,6 @@ local function get_topic_keys(el, username)
 	return reply;
 end
 
-local function get_settings(username, topic) return settings_map:get(username, topic) or {}; end
-
-local function set_settings(username, topic, settings)
-	must("the settings of "..username, settings_map:set(username, topic, settings));
-	return add(get_box(username), { kind = "topic", topic = topic });
-end
-
-local function topic_element(username, topic)
-	local settings = get_settings(username, topic);
-	local function flag(value) if value ~= nil then return value and "true" or "false"; end end
-	local el = st.stanza("topic", { jid = topic, muted = flag(settings.muted), accepted = flag(settings.accepted), keep = settings.keep });
-	for side, id in pairs(settings.read or {}) do
-		el:tag("read", { entry = id, side = side ~= "main" and side or nil }):up();
-	end
-	return el;
-end
-
 local function size_of(entry)
 	local size = #entry.raw + 200;
 	if entry.data then size = size + entry.data.size; end
@@ -402,7 +294,7 @@ local function size_of(entry)
 end
 
 -- Stores an entry whose letter and files were collected in 'held'
-local function store_entry(username, topic, entry, held, backup, report)
+local function store_entry(username, topic, entry, held)
 	local record, me = entry.record, username.."@"..host;
 	local key = item_key(username, topic, entry.id);
 	must("an entry for "..username, item_store:set(key, {
@@ -416,9 +308,9 @@ local function store_entry(username, topic, entry, held, backup, report)
 	add(get_box(username), {
 		kind = "entry", topic = topic, id = entry.id, author = record.data and record.author ~= me and record.author or nil, side = record.side, time = now(), size = size_of(entry), prev = record.previous;
 		key = record.data and record.group and record.epoch and key_name(record.group, record.epoch) or nil;
-		first = first or nil, missing = record.data and not held.data or nil, backup = backup or nil;
+		first = first or nil, missing = record.data and not held.data or nil, fleeting = true;
 		-- Whether the topic is still to be told that it was delivered (section 9.5)
-		report = report and record.data ~= nil and held.data ~= nil and record.author ~= me or nil;
+		report = record.data ~= nil and held.data ~= nil and record.author ~= me or nil;
 	});
 end
 
@@ -431,7 +323,10 @@ local function drop(box, cursor, replaced)
 		local stored = item_store:get(key);
 		if stored then mail.release_all(stored, key); end
 		item_store:set(key, nil);
-		if item.key and not box.epochs[item.key] and not replaced then drop_key(box, item.key); end
+		if item.key and not box.epochs[item.key] and not replaced and box.keys[item.key] then
+			module:open_store("mail1_topic_keys", "map"):set(box.username, item.key, nil);
+			box.keys[item.key] = nil;
+		end
 	end
 end
 
@@ -452,7 +347,11 @@ local function send_report(username, key)
 	local waiting = reports[username] or {};
 	local task = waiting[key] or { tries = 0 };
 	reports[username], waiting[key] = waiting, task;
-	if not report then waiting[key] = nil; return; end
+	-- A held topic is told once it is released
+	if not report or held_map:get(username, report.topic) then
+		if not task.sending then waiting[key] = nil; end
+		return;
+	end
 	if task.sending then return; end
 	task.sending, task.tries = true, task.tries + 1;
 
@@ -511,51 +410,110 @@ end
 -- as others usually can't decrypt it.
 local function note_delivered(box, origin, after)
 	local username = box.username;
-	local added = origin.mls_device and module:fire_event("mls-active-device", { username = username, device = origin.mls_device });
-	local held, keys = held_store:get(username) or {}, {};
+	local added = module:fire_event("mls-active-device", { username = username, device = origin.mls_device });
+	if not added then return; end
+	local keys = {};
 	for _, cursor in ipairs(box.list) do
 		local item = box.items[cursor];
-		if item.kind == "entry" and item.report then
-			if added and cursor <= after and item.time >= added and item.report ~= "confirmed" then
-				item.report = "confirmed";
-				save_item(box, cursor);
-			end
-			if item.report == "confirmed" and not held[item.topic] then
-				keys[add_report(username, item)] = true; -- the latest of each thread remains
-				item.report = nil;
-				save_item(box, cursor);
-			end
+		if item.kind == "entry" and item.report and ((cursor <= after and item.time >= added) or item.report == "confirmed") then
+			keys[add_report(username, item)] = true; -- the latest of each thread remains
+			item.report = nil;
+			save_item(box, cursor);
 		end
 	end
 	for key in pairs(keys) do send_report(username, key); end
 end
 
+-- After a new identity key, confirmations by the earlier devices no longer count (section 9.3)
+local function check_reset(box)
+	local reset = module:fire_event("mls-identity-reset", { username = box.username });
+	if reset == box.reset then return; end
+	for device in pairs(box.devices) do box.devices[device] = 0; end
+	box.reset, box.fetched = reset, 0;
+	save_meta(box);
+end
+
+-- Deletes entries for good, and lets their topics know of letters that no device has had
+local function delete_entries(box, cursors)
+	if not cursors[1] then return; end
+	local username, keys = box.username, {};
+	box.purged = math.max(box.purged, cursors[#cursors]);
+	save_meta(box);
+	for _, cursor in ipairs(cursors) do
+		local item = box.items[cursor];
+		if item.kind == "entry" and item.report == true then keys[add_report(username, item, true)] = true; end
+		drop(box, cursor);
+	end
+	for key in pairs(keys) do send_report(username, key); end
+	module:log("debug", "Deleted %d entries of %s", #cursors, username);
+end
+
+-- Deletes what all devices have (section 9.3): confirmed by some device, and by every device that has
+-- used the mailbox, was active when the entry arrived and still is
+local function delete_delivered(box)
+	check_reset(box);
+	local active = {};
+	for device, after in pairs(box.devices) do
+		local added = module:fire_event("mls-active-device", { username = box.username, device = device });
+		if added then active[#active+1] = { added = added, after = after }; end
+	end
+	local done = {};
+	for _, cursor in ipairs(box.list) do
+		local item = box.items[cursor];
+		if cursor > box.fetched then break; end
+		if item.kind == "entry" and item.fleeting then
+			local everyone = true;
+			for _, device in ipairs(active) do
+				if device.added <= item.time and device.after < cursor then everyone = false; break; end
+			end
+			if everyone then done[#done+1] = cursor; end
+		end
+	end
+	delete_entries(box, done);
+end
+
 local function get_mailbox(el, username, origin)
+	local device = origin.mls_device;
+	if not device then error(mkerr("cancel", "not-allowed", nil, "Name the device first")); end
+	local status = module:fire_event("mls-device-status", { username = username, device = device });
+	if not status or status == "dormant" then error(mkerr("cancel", "not-allowed", nil, "The device is no longer in use")); end
 	local box = get_box(username);
 	for _, child in ipairs(el.tags) do
 		if child.name == "hold" or child.name == "release" then
 			local topic = child.attr.topic;
 			if not topic or not mail.is_account(topic) then error(bad("Invalid 'topic'")); end
 			must("a held topic of "..username, held_map:set(username, topic, child.name == "hold" or nil));
+			if child.name == "release" then
+				for key, report in pairs(report_store:get(username) or {}) do
+					if report.topic == topic then
+						report.time = now();
+						report_map:set(username, key, report);
+						send_report(username, key);
+					end
+				end
+			end
 		end
 	end
+	check_reset(box);
 	local reply = elem("mailbox");
 	local after = 0;
 	if el.attr.after then
 		after = tonumber(el.attr.after);
 		if not after or after % 1 ~= 0 or after < 0 or after > box.cursor then
-			-- Not from this mailbox, for example because the server was restored from a backup
+			-- Not from this mailbox, for example because the server was restored from a copy
 			after, reply.attr.gap = 0, "true";
-		else
-			if after < box.purged then reply.attr.gap = "true"; end
-			if after > box.fetched then
-				box.fetched = after;
-				save_meta(box);
-			end
+		elseif after < box.purged then
+			reply.attr.gap = "true";
 		end
 	end
-	-- 'after' is 0 here if it was missing or not from this mailbox
+	-- 'after' is 0 here if it was missing or not from this mailbox. The device is remembered either way.
+	box.devices[device] = math.max(box.devices[device] or 0, after);
+	if module:fire_event("mls-active-device", { username = username, device = device }) then
+		box.fetched = math.max(box.fetched, after);
+	end
+	save_meta(box);
 	note_delivered(box, origin, after);
+	delete_delivered(box);
 	local max = math.min(tonumber(el.attr.max) or 50, max_page);
 	local cursor, count, bytes, complete = after, 0, 0, true;
 	for _, c in ipairs(box.list) do
@@ -573,12 +531,7 @@ local function get_mailbox(el, username, origin)
 					local topic_key = item.key and box.keys[item.key];
 					if topic_key then el_item:add_child(topic_key_element(item.key, topic_key)); end
 				end
-			elseif item.kind == "topic" then
-				el_item = topic_element(username, item.topic);
-			elseif item.kind == "private" then
-				local data = read(private_store, username);
-				el_item = data and st.stanza("private", { version = int(data.version) });
-			else
+			elseif item.kind == "lost" then
 				el_item = st.stanza("access-lost", { account = item.account, stamp = item.stamp });
 			end
 			if el_item then
@@ -595,147 +548,8 @@ local function get_mailbox(el, username, origin)
 	return reply;
 end
 
-local function get_storage(_, username)
-	return elem("storage", {
-		retention = int(math.floor(retention_days)), unfetched = unfetched;
-		["backup-limit"] = int(backup_limit), ["backup-used"] = int(get_box(username).used);
-	});
-end
-
--- Settings and backup (section 10) -----------------------------------------------------------
-
-local function backup_full(needed, used)
-	return mkerr("cancel", "resource-constraint", elem("backup-full", { needed = int(needed), limit = int(backup_limit), used = int(used) }));
-end
-
--- The entries that the user's copy of a topic refers to, but lacks, and the topic keys that its letters need
-local function missing_entries(box, topic)
-	local el = elem("kept", { ["backup-limit"] = int(backup_limit), ["backup-used"] = int(box.used) });
-	local listed, keys = {}, {};
-	local function list(id)
-		if not listed[id] then el:tag("missing", { entry = id }):up(); end
-		listed[id] = true;
-	end
-	for _, cursor in ipairs(box.list) do
-		local item = box.items[cursor];
-		if item.kind == "entry" and item.topic == topic then
-			if item.missing then list(item.id); end
-			if item.prev and not item.first and not box.by_name[name_of(topic, item.prev)] then list(item.prev); end
-			if item.key and not item.missing and not box.keys[item.key] and not listed[item.key] then
-				listed[item.key] = true;
-				keys[#keys+1] = item;
-			end
-		end
-	end
-	for _, item in ipairs(keys) do
-		local gid, epoch = item.key:match("^(%S+) (%d+)$");
-		el:tag("missing-key", { ["group-id"] = gid, epoch = epoch, side = item.side }):up();
-	end
-	return el;
-end
-
-local function set_topic(el, username)
-	local topic = el.attr.jid;
-	if not topic or not mail.is_account(topic) then error(bad("Invalid 'jid'")); end
-	local box, settings = get_box(username), get_settings(username, topic);
-	for _, name in ipairs { "muted", "accepted" } do
-		if el.attr[name] then
-			settings[name] = mail.bool(el.attr[name]);
-			if settings[name] == nil then error(bad("Invalid '"..name.."'")); end
-		end
-	end
-	for _, read_el in ipairs(each(el, "read")) do
-		local side = read_el.attr.side;
-		if not mail.is_hash(read_el.attr.entry) or side and not mail.is_side(side) then error(bad("Invalid <read/>")); end
-		settings.read = settings.read or {};
-		settings.read[side or "main"] = read_el.attr.entry;
-	end
-	local keep = el.attr.keep;
-	if keep then
-		if keep ~= "yes" and keep ~= "no" then error(bad("Invalid 'keep'")); end
-		local concerned, more = {}, 0;
-		for _, cursor in ipairs(box.list) do
-			local item = box.items[cursor];
-			if item.kind == "entry" and item.topic == topic and (item.backup or false) ~= (keep == "yes") then
-				concerned[#concerned+1] = cursor;
-				more = more + item.size;
-			end
-		end
-		if keep == "yes" and more > 0 and box.used + more > backup_limit then error(backup_full(more, box.used)); end
-		for _, cursor in ipairs(concerned) do
-			box.items[cursor].backup = keep == "yes" or nil;
-			save_item(box, cursor);
-		end
-		box.used = box.used + (keep == "yes" and more or -more);
-		settings.keep = keep;
-	end
-	set_settings(username, topic, settings);
-	announce(username, box, true);
-	if keep then return missing_entries(box, topic); end
-	return true;
-end
-
-local function set_store(el, username)
-	local topic = el.attr.topic;
-	if not topic or not mail.is_account(topic) then error(bad("Invalid 'topic'")); end
-	local keep = get_settings(username, topic).keep;
-	if keep ~= "yes" and keep ~= "partial" then error(mkerr("cancel", "not-allowed", nil, "The topic is not backed up")); end
-	local entries, more = {}, 0;
-	for i, entry_el in ipairs(each(el, "entry")) do
-		local entry = mail.parse_entry(entry_el);
-		if not mail.is_complete(entry) or entry.record.topic ~= topic then error(bad("The letter or a file is missing, or it is of another topic")); end
-		entry.group = {}; -- nobody needs these any more
-		if entry.topic_key then
-			local name, key, replace = parse_topic_key(entry.topic_key, topic, entry.record.side);
-			if not entry.record.epoch or name ~= key_name(entry.record.group, entry.record.epoch) then error(bad("The topic key is of another epoch")); end
-			check_mail_key(username, key.id);
-			entry.store_key = function () set_topic_key(get_box(username), name, key, replace); end;
-		end
-		entries[i] = entry;
-		local box = get_box(username);
-		local item = box.items[box.by_name[name_of(topic, entry.id)]];
-		if not item or not item.backup then more = more + size_of(entry); end
-	end
-	local function check(size)
-		local used = get_box(username).used;
-		if used + size > backup_limit then error(backup_full(size, used)); end
-	end
-	check(more);
-	local work = promise.resolve();
-	for _, entry in ipairs(entries) do
-		work = work:next(function ()
-			local function known()
-				if not has_entry(username, topic, entry) then return false; end
-				local box = get_box(username);
-				local cursor = box.by_name[name_of(topic, entry.id)];
-				local item = box.items[cursor];
-				if not item.backup then
-					check(item.size);
-					item.backup, box.used = true, box.used + item.size;
-					save_item(box, cursor);
-				end
-				return true;
-			end
-			if entry.store_key then entry.store_key(); end
-			if known() then return; end
-			return mail.collect(entry.data, entry.files, max_letter, max_file):next(function (held)
-				local ok, done = pcall(function ()
-					if known() then return true; end
-					check(size_of(entry));
-				end);
-				if not ok or done then
-					mail.drop(held);
-					if not ok then error(done); end
-					return;
-				end
-				store_entry(username, topic, entry, held, true);
-			end);
-		end);
-	end
-	return work:next(function ()
-		announce(username, get_box(username), true);
-		return true;
-	end);
+local function get_storage()
+	return elem("storage", { retention = int(math.floor(retention_days)), unfetched = unfetched });
 end
 
 -- Leaving and blocking (sections 8.8 and 8.9) ---------------------------------------------------
@@ -822,10 +636,15 @@ local function within_limit(name, rate, period)
 	return t:poll(1);
 end
 
--- Invitations and topics that arrive are counted separately, as one normally leads to the other
+-- Invitations and topics that arrive are counted separately, as one normally leads to the other.
+-- Strangers are limited by author, by their server, and all together.
 local function is_too_much(username, author, kind)
 	local roster = rostermanager.load_roster(username, host);
-	if author == username.."@"..host or roster and roster[author] or within_limit(kind.." "..username, stranger_topics_per_day, 86400) then return false; end
+	local _, server = jid_split(author);
+	if author == username.."@"..host or roster and roster[author]
+	or within_limit(kind.." by "..username.." "..author, topics_per_author, 86400)
+	and within_limit(kind.." of "..username.." "..server, topics_per_server, 86400)
+	and within_limit(kind.." "..username, stranger_topics_per_day, 86400) then return false; end
 	module:log("info", "Refused a topic from %s for %s: too many from strangers", author, username);
 	return true;
 end
@@ -918,21 +737,18 @@ local function deliver(el, stanza)
 					mail.drop(held);
 					error(after);
 				end
-				local settings, box, backup = get_settings(username, topic), get_box(username), false;
+				local box = get_box(username);
+				if storage_limit > 0 and unfetched == "keep" and box.used + size_of(entry) > storage_limit then
+					mail.drop(held);
+					error(mkerr("wait", "resource-constraint", nil, "The mailbox is full"));
+				end
 				-- A copy without a letter that is replaced now
 				local old = box.by_name[name_of(topic, entry.id)];
 				if old then drop(box, old, true); end
-				if settings.keep == "yes" or settings.keep == "partial" then
-					backup = box.used + size_of(entry) <= backup_limit;
-					if not backup and settings.keep == "yes" then
-						settings.keep = "partial";
-						set_settings(username, topic, settings);
-					end
-				end
-				store_entry(username, topic, entry, held, backup, true);
+				store_entry(username, topic, entry, held);
 				note_member(username, topic, record);
 				after();
-				announce(username, box, settings.muted or record.author == me);
+				announce(username, box, record.author == me);
 			end);
 			arriving[name] = arrival;
 			local function clear() arriving[name] = nil; end
@@ -1074,11 +890,8 @@ end
 -- Requests ------------------------------------------------------------------------------------------------------
 
 local own = {
-	["get:mail-key"] = get_mail_key, ["set:mail-key"] = set_mail_key;
-	["get:topic-keys"] = get_topic_keys, ["set:topic-keys"] = set_topic_keys;
-	["get:private"] = get_private, ["set:private"] = set_private;
-	["get:mailbox"] = get_mailbox, ["get:storage"] = get_storage;
-	["set:topic"] = set_topic, ["set:store"] = set_store, ["set:leave"] = set_leave;
+	["get:mail-key"] = get_mail_key, ["get:topic-keys"] = get_topic_keys, ["get:private"] = get_private;
+	["get:mailbox"] = get_mailbox, ["get:storage"] = get_storage, ["set:leave"] = set_leave;
 	["get:account"] = get_account, ["set:account"] = set_account;
 };
 for name, f in pairs(own) do
@@ -1114,33 +927,15 @@ end
 module:daily("Delete old mail", function ()
 	for _, username in ipairs(users_of(index_store)) do
 		local box, old = get_box(username), {};
+		delete_delivered(box); -- a device may have been removed or become dormant
 		for _, cursor in ipairs(box.list) do
 			local item = box.items[cursor];
-			if item.kind ~= "topic" and item.kind ~= "private" and not item.backup and now() - item.time > retention_days * 86400 and (unfetched == "delete" or cursor <= box.fetched) then
+			if (item.kind == "entry" or item.kind == "lost") and not item.backup and now() - item.time > retention_days * 86400
+			and (unfetched == "delete" or cursor <= box.fetched) then
 				old[#old+1] = cursor;
 			end
 		end
-		if old[1] then
-			box.purged = math.max(box.purged, old[#old]);
-			save_meta(box);
-			local keys = {};
-			for _, cursor in ipairs(old) do
-				local item = box.items[cursor];
-				-- No device has had it: the author should know
-				if item.kind == "entry" and item.report == true then keys[add_report(username, item, true)] = true; end
-				drop(box, cursor);
-			end
-			for key in pairs(keys) do send_report(username, key); end
-			module:log("debug", "Deleted %d old entries of %s", #old, username);
-		end
-	end
-	-- Keys of letters that have never arrived
-	for _, username in ipairs(users_of(topic_key_store)) do
-		local box, old = get_box(username), {};
-		for name, key in pairs(box.keys) do
-			if not box.epochs[name] and now() - key.time > math.max(retention_days, delivery_days) * 86400 then old[#old+1] = name; end
-		end
-		for _, name in ipairs(old) do drop_key(box, name); end
+		delete_entries(box, old);
 	end
 end);
 
